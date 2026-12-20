@@ -27,6 +27,7 @@ add_executable(epaper_hub_rp2350
     src/sd_spi.c
     src/diskio.c
     src/media.c
+    src/info_modes.c
     third_party/fatfs/ff.c
     third_party/fatfs/ffunicode.c
 )

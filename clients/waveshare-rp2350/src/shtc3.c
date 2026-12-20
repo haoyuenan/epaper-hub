@@ -1,6 +1,8 @@
 #include "shtc3.h"
 #include "board_pins.h"
+#include "battery.h"
 #include "hardware/i2c.h"
+#include <math.h>
 #include <stdint.h>
 
 static uint8_t crc8(const uint8_t *data, int len) {
@@ -17,6 +19,12 @@ static bool shtc3_write_cmd(uint16_t cmd) {
     return i2c_write_blocking(I2C_INST, SHTC3_ADDR, b, 2, false) == 2;
 }
 
+// Saturation vapour pressure over liquid water (Magnus/Tetens, hPa).
+// Valid over the SHTC3 operating range (-40..125 C).
+static float saturation_vapour_pressure(float t_c) {
+    return 6.112f * expf((17.62f * t_c) / (243.12f + t_c));
+}
+
 bool shtc3_read(int *temp_tenths, int *hum_tenths) {
     uint8_t buf[6];
     if (!shtc3_write_cmd(0x3517)) return false; // wake up
@@ -31,14 +39,32 @@ bool shtc3_read(int *temp_tenths, int *hum_tenths) {
     uint16_t raw_h = ((uint16_t)buf[3] << 8) | buf[4];
 
     // RP2350-ePaper-1.54 board thermal/self-heating compensation.
-    bool usb = (*(volatile uint32_t *)0x50110050u & 1u) != 0; // USB SIE_STATUS.VBUS_DETECTED
+    bool usb = board_usb_powered();
     int temp_pre = (int)(((uint32_t)raw_t * 1750u + 0x8000u) >> 16); // tenths + 450
-    int temp = temp_pre - 450 - (usb ? 58 : 44);
-    uint32_t hum_mult = usb ? 1080u : 1080u;
-    int hum = (int)(((uint32_t)raw_h * hum_mult + 0x8000u) >> 16);
+    int heat_comp = usb ? 58 : 44; // empirical board heating correction, tenths C
+    int temp = temp_pre - 450 - heat_comp;
+    int sensor_temp = temp_pre - 450;
+    *temp_tenths = temp;
+
+    // SHTC3 reports RH at the sensor die temperature. Because the board heats
+    // the sensor above ambient, a raw RH reading is correspondingly low. The
+    // correct first-order compensation is to preserve the water-vapour partial
+    // pressure while converting from sensor temperature to estimated ambient:
+    //     RH_amb = RH_sensor * e_sat(T_sensor) / e_sat(T_ambient)
+    // (A fixed RH multiplier is wrong: the error depends nonlinearly on the
+    // temperature rise and on ambient conditions. The old x1.08 hack is gone.)
+    float ts_c = (float)sensor_temp / 10.0f;
+    float ta_c = (float)temp / 10.0f;
+    float rh_sensor = (float)raw_h * 100.0f / 65536.0f;
+    float rh_corr = rh_sensor;
+    if (ts_c > -40.0f && ts_c < 85.0f && ta_c > -40.0f && ta_c < 85.0f) {
+        float es_sensor = saturation_vapour_pressure(ts_c);
+        float es_ambient = saturation_vapour_pressure(ta_c);
+        if (es_ambient > 0.0f) rh_corr = rh_sensor * (es_sensor / es_ambient);
+    }
+    int hum = (int)(rh_corr * 10.0f + 0.5f);
     if (hum < 0) hum = 0;
     if (hum > 1000) hum = 1000;
-    *temp_tenths = temp;
     *hum_tenths = hum;
     return true;
 }

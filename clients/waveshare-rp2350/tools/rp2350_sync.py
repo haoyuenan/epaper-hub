@@ -16,7 +16,12 @@ def read_line(ser, timeout=3.0):
     while time.time() < end:
         if ser.in_waiting:
             c = ser.read(1)
-            if c in (b'\n', b'\r'):
+            # Device output is CRLF-translated. Ignore CR and return only on LF
+            # so the LF after a header line is not left behind to corrupt the
+            # raw payload that follows (e.g. FILE <size> in get).
+            if c == b'\r':
+                continue
+            if c == b'\n':
                 if buf:
                     return bytes(buf)
                 continue
@@ -58,7 +63,8 @@ def main():
             if not line.startswith(b'READY'):
                 return
             ser.write(data)
-            print(read_line(ser, 5).decode('utf-8', 'replace'))
+            # Allow time for the firmware to flush the last block to SD.
+            print(read_line(ser, max(15, 5 + len(data) // 1000)).decode('utf-8', 'replace'))
         elif ns.cmd == 'get':
             remote, local = ns.args[0], ns.args[1]
             ser.write(('send ' + remote + '\r\n').encode())
@@ -67,9 +73,15 @@ def main():
             if not line.startswith(b'FILE'):
                 return
             size = int(line.split()[1])
-            data = ser.read(size)
+            data = bytearray()
+            deadline = time.time() + 10.0
             while len(data) < size:
-                data += ser.read(size - len(data))
+                chunk = ser.read(min(4096, size - len(data)))
+                if chunk:
+                    data += chunk
+                    deadline = time.time() + 10.0
+                elif time.time() > deadline:
+                    raise TimeoutError('timed out receiving file: got %d/%d bytes' % (len(data), size))
             open(local, 'wb').write(data)
             print('saved', local, len(data), 'bytes')
     finally:

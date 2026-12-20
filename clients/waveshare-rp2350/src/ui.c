@@ -87,12 +87,27 @@ void ui_draw_cp(int x, int y, int font, uint32_t cp) {
     }
     const uint8_t *g = ui_extra_glyphs[idx];
     int gw = 7 * font, gh = 7 * font;
+    // Downsample by OR-ing all source pixels covered by each destination cell.
+    // Point sampling skipped rows/columns (including row 15) and lost strokes
+    // when Chinese glyphs were drawn with font 1 or 2.
     for (int row = 0; row < gh; row++) {
-        int sy = row * 16 / gh;
-        uint16_t bits = ((uint16_t)g[sy * 2] << 8) | g[sy * 2 + 1];
+        int y0 = row * 16 / gh;
+        int y1 = (row + 1) * 16 / gh;
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > 16) y1 = 16;
         for (int col = 0; col < gw; col++) {
-            int sx = col * 16 / gw;
-            if (bits & (0x8000u >> sx)) ui_set_pixel(x + col, y + row, true);
+            int x0 = col * 16 / gw;
+            int x1 = (col + 1) * 16 / gw;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > 16) x1 = 16;
+            bool on = false;
+            for (int sy = y0; sy < y1 && !on; sy++) {
+                uint16_t bits = ((uint16_t)g[sy * 2] << 8) | g[sy * 2 + 1];
+                for (int sx = x0; sx < x1; sx++) {
+                    if (bits & (0x8000u >> sx)) { on = true; break; }
+                }
+            }
+            if (on) ui_set_pixel(x + col, y + row, true);
         }
     }
 }
@@ -113,12 +128,41 @@ void ui_draw_text_centered(int y, int font, const char *text) {
     ui_draw_text(x, y, font, text);
 }
 
+void ui_draw_text_centered_fit(int y, int font, const char *text) {
+    const int max_w = EPD_WIDTH - 20;
+    if (ui_text_width(font, text) <= max_w) {
+        ui_draw_text_centered(y, font, text);
+        return;
+    }
+    char buf[256];
+    size_t outn = 0;
+    int acc = 0;
+    int suffix_w = ui_text_width(font, "..");
+    const char *p = text;
+    uint32_t cp;
+    while (*p) {
+        const char *before = p;
+        ui_utf8_next(&p, &cp);
+        int cw = ui_cp_width(font, cp);
+        size_t blen = (size_t)(p - before);
+        if (acc + cw + suffix_w > max_w) break;
+        if (outn + blen + 3 > sizeof(buf)) break;
+        memcpy(buf + outn, before, blen);
+        outn += blen;
+        acc += cw;
+    }
+    buf[outn++] = '.';
+    buf[outn++] = '.';
+    buf[outn] = 0;
+    ui_draw_text_centered(y, font, buf);
+}
+
 void ui_draw_header(const char *text) {
     ui_draw_text_centered(10, 2, text);
 }
 
 void ui_draw_footer(const char *text) {
-    ui_draw_text_centered(188, 1, text);
+    ui_draw_text_centered(176, 2, text);
 }
 
 static bool is_break_char(uint32_t cp) {

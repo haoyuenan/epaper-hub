@@ -17,6 +17,7 @@
 #include "audio.h"
 #include "ui.h"
 #include "media.h"
+#include "info_modes.h"
 #include "ff.h"
 #include <stdio.h>
 #include <string.h>
@@ -29,7 +30,9 @@
 #define MODE_PHOTOS 3
 #define MODE_SETTINGS 4
 #define MODE_DEVICE 5
-#define MODE_COUNT 6
+#define MODE_CALENDAR 6
+#define MODE_TREND 7
+#define MODE_COUNT 8
 
 static int g_mode = MODE_CLOCK;
 static bool g_active = false;
@@ -37,8 +40,12 @@ static bool g_clock12 = false;
 static int g_refresh_idx = 0;
 static int g_settings_cursor = 0;
 static const int k_refresh_minutes[3] = {1, 3, 5};
-static const char *const k_mode_names[MODE_COUNT] = {"clock", "books", "vocab", "photos", "settings", "device"};
-static const char *const k_mode_titles[MODE_COUNT] = {"Clock", "Books", "Vocabulary", "Photos", "Settings", "Device"};
+static const char *const k_mode_names[MODE_COUNT] = {"clock", "books", "vocab", "photos", "settings", "device", "calendar", "trend"};
+static const char *const k_mode_titles[MODE_COUNT] = {"Clock", "Books", "Vocabulary", "Photos", "Settings", "Device", "Calendar", "Trend"};
+static const int k_mode_cycle[MODE_COUNT] = {
+    MODE_CLOCK, MODE_CALENDAR, MODE_BOOKS, MODE_VOCAB,
+    MODE_PHOTOS, MODE_SETTINGS, MODE_DEVICE, MODE_TREND
+};
 static const char *g_display_status = "ready";
 static uint64_t g_next_refresh_us = 0;
 
@@ -50,6 +57,13 @@ static uint64_t g_next_beep_us = 0;
 
 static volatile bool s_wake_event = false;
 static bool s_aon_started = false;
+
+// Called from the TinyUSB background task once the host has enumerated us.
+// When running from battery we may be in WFI, so wake the main loop to
+// re-render the USB/battery status and accept serial commands.
+void tud_mount_cb(void) {
+    s_wake_event = true;
+}
 
 static void board_power_init(void) {
     gpio_init(PIN_BAT_CONTROL);
@@ -91,11 +105,17 @@ static void idle_wait_until_us(uint64_t target_us) {
     ts.tv_sec += (time_t)(delta / 1000000ull);
     ts.tv_nsec += (long)((delta % 1000000ull) * 1000ull);
     if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
+    if (board_usb_powered()) return;
     s_wake_event = false;
     gpio_set_irq_enabled_with_callback(PIN_PWR_KEY, GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE, true, sleep_gpio_cb);
     aon_timer_enable_alarm(&ts, sleep_alarm_cb, false);
-    while (!s_wake_event) {
-        __wfi();
+    while (!s_wake_event && !board_usb_powered()) {
+        // Avoid the classic check-then-WFI lost-wakeup race: mask IRQs while
+        // re-checking the flag, then WFI. Any pending IRQ wakes WFI even with
+        // PRIMASK set, and restore_interrupts() lets the handler update the flag.
+        uint32_t save = save_and_disable_interrupts();
+        if (!s_wake_event && !board_usb_powered()) __wfi();
+        restore_interrupts(save);
     }
     aon_timer_disable_alarm();
     gpio_set_irq_enabled(PIN_PWR_KEY, GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE, false);
@@ -127,7 +147,7 @@ static void render_alarm(void) {
         strftime(buf, sizeof(buf), "%H:%M", &t);
         ui_draw_text_centered(98, 4, buf);
     }
-    ui_draw_footer("PWR to stop");
+    ui_draw_footer("短按停止");
 }
 
 static void render_clock(void) {
@@ -136,11 +156,18 @@ static void render_clock(void) {
         ui_draw_text_centered(48, 2, "Clock not set");
         ui_draw_text_centered(88, 1, "Set time via USB serial");
     } else {
-        char tbuf[24], dbuf[24];
+        char tbuf[24], dbuf[24], dbuf2[40];
+        static const char *const wd_cn[7] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
         strftime(tbuf, sizeof(tbuf), g_clock12 ? "%I:%M %p" : "%H:%M", &t);
         strftime(dbuf, sizeof(dbuf), "%Y-%m-%d", &t);
-        ui_draw_text_centered(10, 2, dbuf);
-        ui_draw_text_centered(g_clock12 ? 49 : 42, g_clock12 ? 3 : 5, tbuf);
+        int wd = t.tm_wday;
+        if (wd < 0 || wd > 6) wd = 0;
+        snprintf(dbuf2, sizeof(dbuf2), "%s %s", dbuf, wd_cn[wd]);
+        ui_draw_text_centered(17, 2, dbuf2);
+        char sub[64];
+        info_clock_subline(&t, sub, sizeof(sub));
+        if (sub[0]) ui_draw_text_centered(43, 2, sub);
+        ui_draw_text_centered(g_clock12 ? 76 : 69, g_clock12 ? 3 : 5, tbuf);
     }
     int temp10, hum10;
     if (shtc3_read(&temp10, &hum10)) {
@@ -151,9 +178,9 @@ static void render_clock(void) {
         snprintf(buf, sizeof(buf), "%s%u.%u℃ %u.%u%%", sign,
                  (unsigned)(at / 10), (unsigned)(at % 10),
                  (unsigned)(ah / 10), (unsigned)(ah % 10));
-        ui_draw_text_centered(92, 2, buf);
+        ui_draw_text_centered(116, 2, buf);
     } else {
-        ui_draw_text_centered(92, 2, "SHTC3 unavailable");
+        ui_draw_text_centered(116, 2, "SHTC3 error");
     }
     char bat[40];
     int pct = battery_percent();
@@ -161,14 +188,14 @@ static void render_clock(void) {
     if (usb) snprintf(bat, sizeof(bat), "USB %d%% %.2fV", pct, battery_voltage());
     else if (pct <= 10) snprintf(bat, sizeof(bat), "LOW %d%% %.2fV", pct, battery_voltage());
     else snprintf(bat, sizeof(bat), "BAT %d%% %.2fV", pct, battery_voltage());
-    ui_draw_text_centered(118, 2, bat);
-    ui_draw_text_centered(176, 2, "短按切换 长按刷新");
+    ui_draw_text_centered(142, 2, bat);
+    ui_draw_footer("短按切换 长按刷新");
 }
 
 static void render_settings(void) {
     ui_draw_header("Settings");
     if (!g_active) {
-        ui_draw_footer("PWR next / Hold open");
+        ui_draw_footer("短按切换 长按进入");
         return;
     }
     char line1[48], line2[48];
@@ -178,7 +205,7 @@ static void render_settings(void) {
     ui_draw_text_centered(62, 1, line1);
     ui_draw_text_centered(93, 1, line2);
     ui_draw_text_centered(131, 1, "Active until restart");
-    ui_draw_footer("Next / Hold change / Double back");
+    ui_draw_footer("短按选 长按改 双击返回");
 }
 
 static void render_current(void) {
@@ -193,21 +220,18 @@ static void render_current(void) {
             ui_draw_text_centered(63, 3, "RP2350");
             ui_draw_text_centered(102, 2, "200 x 200");
             ui_draw_text_centered(134, 1, "USB serial / microSD");
-            ui_draw_footer("PWR next / Hold refresh");
+            ui_draw_footer("短按切换 长按刷新");
         } else if (g_mode == MODE_SETTINGS) {
             render_settings();
+        } else if (g_mode == MODE_CALENDAR) {
+            info_calendar_render();
+        } else if (g_mode == MODE_TREND) {
+            info_trend_render();
         } else if (!g_active) {
             ui_draw_text_centered(80, 1, "Content from microSD");
-            ui_draw_footer("PWR next / Hold open");
+            ui_draw_footer("短按切换 长按进入");
         } else {
             media_render(g_mode);
-        }
-        if (!g_alarm_ringing) {
-            char bat[40];
-            int pct = battery_percent();
-            bool usb = board_usb_powered();
-            snprintf(bat, sizeof(bat), "%s %d%% %.2fV", usb ? "USB" : "BAT", pct, battery_voltage());
-            ui_draw_text_centered(166, 2, bat);
         }
     }
     bool ok = bsp_epd_display(ui_fb());
@@ -238,6 +262,11 @@ static void print_status(void) {
     const char *ms = media_status();
     if (strcmp(ms, "idle") == 0 && g_mode >= MODE_BOOKS && g_mode <= MODE_PHOTOS && !media_card_ok()) ms = "card unavailable";
     printf("Mode: %s | Media: %s\n", k_mode_names[g_mode], ms);
+    if (rtc_get_time(&t)) {
+        char sub[64];
+        info_clock_subline(&t, sub, sizeof(sub));
+        if (sub[0]) printf("Calendar: %s\n", sub);
+    }
     if (g_alarm_enabled) printf("Alarm: %02d:%02d\n", g_alarm_hour, g_alarm_min);
 }
 
@@ -253,7 +282,11 @@ static void do_next(void) {
     if (!g_active) {
         int old = g_mode;
         if (old == MODE_BOOKS || old == MODE_VOCAB || old == MODE_PHOTOS) media_exit(old);
-        g_mode = (g_mode + 1) % MODE_COUNT;
+        int pos = 0;
+        for (int i = 0; i < MODE_COUNT; i++) {
+            if (k_mode_cycle[i] == g_mode) { pos = i; break; }
+        }
+        g_mode = k_mode_cycle[(pos + 1) % MODE_COUNT];
         g_active = false;
         media_reset_all();
         render_current();
@@ -312,7 +345,7 @@ static void set_mode(int m) {
 }
 
 static void print_help(void) {
-    printf("Commands: status | card | set YYYY-MM-DD HH:MM:SS | mode clock/books/vocab/photos/settings/device | next | open | back | refresh | alarm HH:MM|off | beep | ls [path] | cat <path> | rm <path> | mkdir <path> | send <path> | recv <path> <size>\n");
+    printf("Commands: status | card | set YYYY-MM-DD HH:MM:SS | mode clock/calendar/books/vocab/photos/settings/device/trend | next | open | back | refresh | alarm HH:MM|off | beep | ls [path] | cat <path> | rm <path> | mkdir <path> | send <path> | recv <path> <size>\n");
 }
 
 static void alarm_save(void) {
@@ -348,7 +381,7 @@ static void handle_line(char *line) {
     if (strcmp(line, "status") == 0) {
         print_status();
     } else if (strcmp(line, "card") == 0) {
-        printf("Card: FatFs %d\n", media_card_result());
+        printf("Card: FatFs %d\n", media_mount_fresh());
     } else if (strncmp(line, "mode ", 5) == 0) {
         const char *arg = line + 5;
         bool ok = false;
@@ -370,6 +403,7 @@ static void handle_line(char *line) {
         if (strcmp(line + 6, "off") == 0) {
             g_alarm_enabled = false;
             alarm_save();
+            stop_alarm_if_ringing();
             printf("Alarm off\n");
         } else {
             int hh, mm;
@@ -480,14 +514,22 @@ int main(void) {
     rtc_bus_init();
     battery_init();
     logbook_init();
-    audio_init();
+    // Audio/codec PIO clocks are only needed for beeps (audio_beep initializes lazily).
     alarm_load();
     sync_aon_time();
     bsp_epd_init();
+    // Sample USB state before the first render so a hot-plug during the
+    // initial (slow) e-paper refresh still triggers a re-render.
+    bool last_usb = board_usb_powered();
     render_current();
     while (true) {
         console_poll();
         bool button_active = button_poll();
+        bool usb_now = board_usb_powered();
+        if (usb_now != last_usb) {
+            last_usb = usb_now;
+            render_current();
+        }
         check_alarm();
         if (g_alarm_ringing) {
             uint64_t now = time_us_64();

@@ -2,6 +2,8 @@
 #include "media.h"
 #include "ff.h"
 #include "pico/stdlib.h"
+#include "pico/stdio_usb.h"
+#include "pico/stdio.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -86,12 +88,16 @@ static bool do_send(const char *arg) {
     DWORD sz = f_size(&f);
     printf("FILE %lu\n", (unsigned long)sz);
     fflush(stdout);
+    // The USB stdio driver translates every '\n' to "\r\n" by default. Disable
+    // that for the raw file payload so binary transfers (e.g. .epimg) are exact.
+    stdio_set_translate_crlf(&stdio_usb, false);
     char buf[512];
     UINT br = 0;
     while (f_read(&f, buf, sizeof(buf), &br) == FR_OK && br > 0) {
         fwrite(buf, 1, br, stdout);
     }
     fflush(stdout);
+    stdio_set_translate_crlf(&stdio_usb, true);
     f_close(&f);
     return true;
 }
@@ -112,13 +118,22 @@ static bool do_recv(const char *arg) {
     fflush(stdout);
     long got = 0;
     bool ok = true;
+    char chunk[512];
+    size_t chunk_len = 0;
     while (got < size) {
         int c = getchar_timeout_us(2000000);
         if (c < 0) { ok = false; break; }
-        uint8_t b = (uint8_t)c;
-        UINT bw = 0;
-        if (f_write(&f, &b, 1, &bw) != FR_OK || bw != 1) { ok = false; break; }
+        chunk[chunk_len++] = (char)(uint8_t)c;
         got++;
+        if (chunk_len == sizeof(chunk)) {
+            UINT bw = 0;
+            if (f_write(&f, chunk, (UINT)chunk_len, &bw) != FR_OK || bw != chunk_len) { ok = false; break; }
+            chunk_len = 0;
+        }
+    }
+    if (ok && chunk_len > 0) {
+        UINT bw = 0;
+        if (f_write(&f, chunk, (UINT)chunk_len, &bw) != FR_OK || bw != chunk_len) ok = false;
     }
     f_close(&f);
     if (!ok) f_unlink(path);

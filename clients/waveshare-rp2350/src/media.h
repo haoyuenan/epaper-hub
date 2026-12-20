@@ -7,6 +7,7 @@ void media_exit(int mode);
 bool media_action(int mode, int action); // 1=next, 2=open/hold, 3=back
 void media_render(int mode);
 const char *media_status(void);
+int media_mount_fresh(void);
 int media_card_result(void);
 bool media_card_ok(void);
 void media_reset_all(void);

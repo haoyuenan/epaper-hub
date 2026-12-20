@@ -8,6 +8,8 @@ uint8_t *ui_fb(void);
 void ui_set_pixel(int x, int y, bool black);
 void ui_draw_text(int x, int y, int font, const char *text);
 void ui_draw_text_centered(int y, int font, const char *text);
+// Centered, but truncates over-long dynamic text with ".." to keep 10px margins.
+void ui_draw_text_centered_fit(int y, int font, const char *text);
 void ui_draw_header(const char *text);
 void ui_draw_footer(const char *text);
 int ui_text_width(int font, const char *text);

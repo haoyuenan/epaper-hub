@@ -3,6 +3,7 @@
 #include "ui.h"
 #include "ff.h"
 #include "sd_spi.h"
+#include "pico/time.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -15,15 +16,21 @@ static FRESULT s_fr = FR_NOT_READY;
 static const char *s_media_status = "idle";
 static char s_filebuf[64 * 1024];
 
-FRESULT media_mount_fresh(void) {
+int media_mount_fresh(void) {
     if (s_mounted) { f_mount(NULL, "0:", 0); s_mounted = false; }
     s_fr = f_mount(&s_fs, "0:", 1);
     s_mounted = (s_fr == FR_OK);
     return s_fr;
 }
 
+static uint32_t s_last_probe_ms = 0;
 int media_card_result(void) {
-    if (!s_mounted) media_mount_fresh();
+    if (s_mounted) return FR_OK;
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (s_fr != FR_OK && s_last_probe_ms && (uint32_t)(now - s_last_probe_ms) < 5000u) return s_fr;
+    s_last_probe_ms = now;
+    media_mount_fresh();
+    if (s_mounted) s_last_probe_ms = 0;
     return s_fr;
 }
 
@@ -85,14 +92,83 @@ static const char *find_key_in_object(const char *obj, const char *end, const ch
     return NULL;
 }
 
+static int json_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool json_parse_u16(const char **pp, const char *end, uint32_t *out) {
+    const char *p = *pp;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        if (p >= end) return false;
+        int h = json_hex_digit(*p++);
+        if (h < 0) return false;
+        v = (v << 4) | (uint32_t)h;
+    }
+    *pp = p;
+    *out = v;
+    return true;
+}
+
+static bool json_append_utf8(char *out, size_t cap, size_t *n, uint32_t cp) {
+    if (cp == 0) cp = 0xFFFDu;
+    size_t need = cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4));
+    if (*n + need >= cap) return false;
+    if (need == 1) {
+        out[(*n)++] = (char)cp;
+    } else if (need == 2) {
+        out[(*n)++] = (char)(0xC0 | (cp >> 6));
+        out[(*n)++] = (char)(0x80 | (cp & 0x3F));
+    } else if (need == 3) {
+        out[(*n)++] = (char)(0xE0 | (cp >> 12));
+        out[(*n)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[(*n)++] = (char)(0x80 | (cp & 0x3F));
+    } else {
+        out[(*n)++] = (char)(0xF0 | (cp >> 18));
+        out[(*n)++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[(*n)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[(*n)++] = (char)(0x80 | (cp & 0x3F));
+    }
+    return true;
+}
+
 static void json_unescape_string(const char *p, const char *end, char *out, size_t cap) {
     size_t n = 0;
-    if (p >= end || *p != '"') { if (cap) out[0] = 0; return; }
+    if (cap == 0) return;
+    if (p >= end || *p != '"') { out[0] = 0; return; }
     p++;
     while (p < end && *p && *p != '"' && n + 1 < cap) {
         char c = *p++;
         if (c == '\\' && p < end) {
             char e = *p++;
+            if (e == 'u') {
+                uint32_t cp = 0;
+                if (!json_parse_u16(&p, end, &cp)) {
+                    if (!json_append_utf8(out, cap, &n, '?')) break;
+                    continue;
+                }
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    uint32_t lo = 0;
+                    if (p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                        const char *q = p + 2;
+                        if (json_parse_u16(&q, end, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                            p = q;
+                        } else {
+                            cp = 0xFFFDu;
+                        }
+                    } else {
+                        cp = 0xFFFDu;
+                    }
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    cp = 0xFFFDu;
+                }
+                if (!json_append_utf8(out, cap, &n, cp)) break;
+                continue;
+            }
             switch (e) {
                 case 'n': c = '\n'; break;
                 case 'r': c = '\r'; break;
@@ -103,6 +179,7 @@ static void json_unescape_string(const char *p, const char *end, char *out, size
                 default: c = e; break;
             }
         }
+        if (n + 1 >= cap) break;
         out[n++] = c;
     }
     out[n] = 0;
@@ -175,7 +252,7 @@ static void books_paginate(const char *text) {
     const char *p = text;
     while (*p && s_book_pages < MAX_PAGES) {
         s_book_offsets[s_book_pages] = (uint32_t)(p - text);
-        size_t used = wrap_measure(p, 180, 1, 12);
+        size_t used = wrap_measure(p, 180, 1, 11);
         if (used == 0) break;
         p += used;
         s_book_pages++;
@@ -248,12 +325,12 @@ static void books_render(void) {
     if (!s_book_reading) {
         if (!media_card_ok()) {
             ui_draw_text_centered(80, 2, "Card unavailable");
-            ui_draw_footer("Next / Hold open / Double back");
+            ui_draw_footer("短按选 长按开 双击返回");
             return;
         }
         if (s_book_count == 0) {
-            ui_draw_text_centered(80, 2, "No usable content");
-            ui_draw_footer("Next / Hold open / Double back");
+            ui_draw_text_centered(80, 2, "No usable files");
+            ui_draw_footer("短按选 长按开 双击返回");
             return;
         }
         int first = 0;
@@ -262,23 +339,23 @@ static void books_render(void) {
             int idx = first + i;
             char line[128];
             snprintf(line, sizeof(line), "%s%s", idx == s_book_sel ? "> " : "  ", s_book_titles[idx]);
-            ui_draw_text_centered(48 + i * 16, 1, line);
+            ui_draw_text_centered_fit(48 + i * 16, 1, line);
         }
-        ui_draw_footer("Next / Hold open / Double back");
+        ui_draw_footer("短按选 长按开 双击返回");
         return;
     }
     if (s_book_pages <= 0) {
         ui_draw_text_centered(80, 2, "Book read failed");
-        ui_draw_footer("Next / Double back");
+        ui_draw_footer("双击返回");
         return;
     }
-    ui_draw_text_centered(34, 2, s_book_cur_title);
+    ui_draw_text_centered_fit(34, 2, s_book_cur_title);
     if (s_book_page >= 0 && s_book_page < s_book_pages) {
         const char *page = s_filebuf + s_book_offsets[s_book_page];
         ui_draw_wrapped(page, 10, 58, 180, 1, 10, 11);
     }
-    if (s_book_page >= s_book_pages - 1) ui_draw_footer("End / Double back");
-    else ui_draw_footer("Next / Double back");
+    if (s_book_page >= s_book_pages - 1) ui_draw_footer("已到末尾 双击返回");
+    else ui_draw_footer("短按翻页 双击返回");
 }
 
 static bool books_action(int action) {
@@ -383,30 +460,31 @@ static void vocab_render(void) {
     ui_draw_header("Vocabulary");
     if (!media_card_ok()) {
         ui_draw_text_centered(80, 2, "Card unavailable");
-        ui_draw_footer("Next / Double back");
+        ui_draw_footer("短按切换 双击返回");
         return;
     }
     if (!s_vocab_loaded) {
-        ui_draw_text_centered(80, 2, "No usable content");
-        ui_draw_footer("Next / Double back");
+        ui_draw_text_centered(80, 2, "No usable files");
+        ui_draw_footer("短按切换 双击返回");
         return;
     }
     vocab_word_t *w = &s_words[s_word_idx];
-    ui_draw_text_centered(38, 3, w->word);
-    if (w->phonetic[0]) ui_draw_text_centered(88, 1, w->phonetic);
+    ui_draw_text_centered_fit(38, 3, w->word);
+    if (w->phonetic[0]) ui_draw_text_centered_fit(88, 1, w->phonetic);
     if (!s_word_revealed) {
-        ui_draw_footer("Tap to reveal / Double back");
+        ui_draw_footer("短按查看 双击返回");
         return;
     }
     if (w->meaning[0]) ui_draw_wrapped(w->meaning, 10, 108, 180, 1, 10, 3);
     if (w->example[0]) ui_draw_wrapped(w->example, 10, 142, 180, 1, 9, 3);
-    if (s_word_just_mastered) ui_draw_footer("Mastered / Next / Double back");
-    else ui_draw_footer("Next / Hold mark / Double back");
+    if (s_word_just_mastered) ui_draw_footer("已掌握 短按继续 双击返回");
+    else ui_draw_footer("下一词 长按标记 双击返回");
 }
 
 static bool vocab_mark_mastered(void) {
     if (s_word_count <= 0) return false;
     vocab_word_t *w = &s_words[s_word_idx];
+    if (w->mastered) { s_word_just_mastered = true; return true; }
     char line[64];
     snprintf(line, sizeof(line), "%s\n", w->word);
     if (!write_text_file("0:/vocab/mastered.txt", line, true)) return false;
@@ -514,8 +592,8 @@ static void photos_render(void) {
     if (!media_card_ok() || s_photo_count <= 0) {
         ui_clear();
         ui_draw_header("Photos");
-        ui_draw_text_centered(80, 2, media_card_ok() ? "No usable content" : "Card unavailable");
-        ui_draw_footer("Next / Double back");
+        ui_draw_text_centered(80, 2, media_card_ok() ? "No usable files" : "Card unavailable");
+        ui_draw_footer("短按切换 双击返回");
         return;
     }
     // Draw into framebuffer and overlay a small counter box.
@@ -523,8 +601,8 @@ static void photos_render(void) {
     if (!photo_show_current()) {
         ui_clear();
         ui_draw_header("Photos");
-        ui_draw_text_centered(80, 2, "Photo read failed");
-        ui_draw_footer("Next / Double back");
+        ui_draw_text_centered(80, 2, "Photo failed");
+        ui_draw_footer("短按切换 双击返回");
         return;
     }
     char cnt[24];
@@ -534,6 +612,11 @@ static void photos_render(void) {
         for (int x = 2; x < 2 + (int)strlen(cnt) * 6 + 4 && x < EPD_WIDTH; x++)
             ui_set_pixel(x, y, false);
     ui_draw_text(4, 3, 1, cnt);
+    // Bottom hint strip so every page has the same Chinese button hint.
+    for (int yy = 170; yy < 194; yy++)
+        for (int xx = 24; xx < 176; xx++)
+            ui_set_pixel(xx, yy, false);
+    ui_draw_footer("短按切换 双击返回");
 }
 
 static bool photos_action(int action) {

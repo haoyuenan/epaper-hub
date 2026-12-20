@@ -3,6 +3,7 @@
 #include "hardware/adc.h"
 #include "hardware/gpio.h"
 #include <stdint.h>
+#include "tusb.h"
 
 #define BAT_ADC_CHANNEL 3
 #define BAT_ADC_PIN 29
@@ -35,6 +36,10 @@ int battery_percent(void) {
 }
 
 bool board_usb_powered(void) {
-    // RP2350 USBCTRL_REGS->SIE_STATUS.VBUS_DETECTED (bit 0)
-    return (*(volatile uint32_t *)0x50110050u & 1u) != 0;
+    // Use the TinyUSB device state instead of SIE_STATUS.VBUS_DETECTED:
+    // the RP2040/RP2350 TinyUSB DCD force-enables VBUS detect, so after an
+    // unplug the stack stays "mounted" and reports USB suspend (3 ms bus idle)
+    // instead of an unmount event. Check both mounted and not suspended.
+    if (!tud_inited()) return false;
+    return tud_mounted() && !tud_suspended();
 }
