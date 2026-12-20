@@ -1,0 +1,12 @@
+// pico_cmake_set PICO_PLATFORM=rp2350
+// pico_cmake_set_default PICO_FLASH_SIZE_BYTES = (16 * 1024 * 1024)
+// Board definition for Waveshare RP2350-ePaper-1.54
+#ifndef _BOARDS_WAVESHARE_RP2350_EPAPER_154_H
+#define _BOARDS_WAVESHARE_RP2350_EPAPER_154_H
+
+#define PICO_RP2350A 1
+#define PICO_BOOT_STAGE2_CHOOSE_W25Q080 1
+#define PICO_RP2350_A2_SUPPORTED 1
+#define PICO_DEFAULT_LED_PIN 25
+#define PICO_FLASH_SIZE_BYTES (16 * 1024 * 1024)
+#endif
