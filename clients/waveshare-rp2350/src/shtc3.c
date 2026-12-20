@@ -25,6 +25,16 @@ static float saturation_vapour_pressure(float t_c) {
     return 6.112f * expf((17.62f * t_c) / (243.12f + t_c));
 }
 
+// Board calibration constants for this RP2350-ePaper-1.54 unit:
+// Temperature self-heating measured against the reference hygrometer:
+// USB charging adds ~4.5 C, long-term battery operation adds ~3.1 C.
+// The small supply-dependent RH trims compensate residual sensor/airflow
+// differences after the physical Magnus temperature conversion below.
+#define TEMP_HEAT_USB_TENTHS      45
+#define TEMP_HEAT_BATTERY_TENTHS  31
+#define RH_TRIM_USB               0.97f
+#define RH_TRIM_BATTERY           1.03f
+
 bool shtc3_read(int *temp_tenths, int *hum_tenths) {
     uint8_t buf[6];
     if (!shtc3_write_cmd(0x3517)) return false; // wake up
@@ -41,7 +51,7 @@ bool shtc3_read(int *temp_tenths, int *hum_tenths) {
     // RP2350-ePaper-1.54 board thermal/self-heating compensation.
     bool usb = board_usb_powered();
     int temp_pre = (int)(((uint32_t)raw_t * 1750u + 0x8000u) >> 16); // tenths + 450
-    int heat_comp = usb ? 58 : 44; // empirical board heating correction, tenths C
+    int heat_comp = usb ? TEMP_HEAT_USB_TENTHS : TEMP_HEAT_BATTERY_TENTHS;
     int temp = temp_pre - 450 - heat_comp;
     int sensor_temp = temp_pre - 450;
     *temp_tenths = temp;
@@ -56,6 +66,7 @@ bool shtc3_read(int *temp_tenths, int *hum_tenths) {
     float ts_c = (float)sensor_temp / 10.0f;
     float ta_c = (float)temp / 10.0f;
     float rh_sensor = (float)raw_h * 100.0f / 65536.0f;
+    rh_sensor *= usb ? RH_TRIM_USB : RH_TRIM_BATTERY;
     float rh_corr = rh_sensor;
     if (ts_c > -40.0f && ts_c < 85.0f && ta_c > -40.0f && ta_c < 85.0f) {
         float es_sensor = saturation_vapour_pressure(ts_c);
