@@ -8,11 +8,9 @@
 
 ## 功能
 
-- 串口命令：`status`、`card`、`set YYYY-MM-DD HH:MM:SS`、`mode clock/books/vocab/photos/settings/device`、`next`、`open`、`back`、`refresh`
+- 串口命令：`status`、`card`、`set YYYY-MM-DD HH:MM:SS`、`mode clock/books/trend/device/settings/calendar`、`next`、`open`、`back`、`refresh`
 - 时钟天气：PCF85063 RTC、SHTC3 温湿度（含板级发热补偿）、USB 12/24 小时制、1/3/5 分钟刷新
 - 书籍：`/books/<目录>/meta.json` + `content.txt`，支持书架、翻页和 `rp2350.pos` 进度记录
-- 背单词：`/vocab/deck.json`（`words` 数组：`word/phonetic/meaning/example`）+ `/vocab/mastered.txt`
-- 相框：`/photos/order.txt` 或目录扫描 `.epimg`（200×200 1-bit，5000 字节）
 - 设备信息、设置、PWR 按键短按/长按/双击
 
 ## 硬件配置
@@ -103,9 +101,12 @@ clients/waveshare-rp2350/
 - **电池电量与低电保护**
   - ADC 读取 GPIO29 电池电压，时钟页和 `status` 显示电量百分比、电压、USB/电池状态
   - 低于 5% 时屏幕上显示 `LOW BAT`，并降低刷新频率到 15 分钟
+  - 电池供电电压 ≤ 3.40V 时显示低电关机画面、关闭屏幕，并释放 GPIO28 电池锁存脚自动断电；检测到 USB 供电时自动恢复
 - **定时休眠/唤醒**
-  - 电池供电时主循环使用 RP2350 AON timer + `__wfi()` 低功耗等待，按刷新周期唤醒；PWR 键边沿可随时唤醒
+  - 电池供电进入休眠时使用 RP2350 Pstate 深度休眠（关闭 switched core、XIP cache 和 SRAM，休眠前释放 USB，POWMAN 定时器切到 LPOSC），由 AON timer 或 PWR 按键唤醒；唤醒后芯片从 boot ROM 重启
+  - 串口 `sleep [sec]` 可手动进入深度休眠并定时唤醒（默认 5 秒）
   - USB 供电时保持全速响应串口
+  - 深度休眠唤醒后模式回到 Clock；设置和闹钟依赖 SD 卡中的文件恢复
 - **闹钟**
   - 串口命令：`alarm HH:MM`、`alarm off`
   - 闹钟保存到 SD 卡 `0:/alarm.txt`，到点显示 ALARM 页面、LED 闪烁并通过 ES8311 播放提示音
@@ -122,8 +123,23 @@ clients/waveshare-rp2350/
   - 配套脚本：`tools/rp2350_sync.py`（需要 `pip install pyserial`）
 - **提示音**
   - `beep` 命令测试 ES8311 + PIO 喇叭输出
+  - `twinkle` 命令播放《小星星》旋律（C4–A4 方波音序，约 14 秒）
+- **局刷与屏幕电源管理**
+  - 时钟刷新、页面翻页等常规更新使用 SSD1681 局刷；每 12 次局刷或切换模式、闹钟响铃、执行 `refresh` 时自动做一次全刷清除残影
+  - 睡眠前先向屏幕发送深度休眠命令并关闭 3.3V 电源（`bsp_epd_shutdown()`）；唤醒后的首次刷新自动重新上电并全刷
+- **设置持久化**
+  - 设置页可修改：时钟 12/24 小时制、刷新间隔（1/3/5 分钟）、温度单位（C/F）、日历周起始日（Sun/Mon）、局刷开关、农历显示开关
+  - 以上设置保存到 SD 卡 `0:/settings.txt`（`clock12`、`refresh_min`、`temp_f`、`week_mon`、`partial`、`lunar`），开机自动加载
+  - 未插卡或写入失败时设置页显示 `SD save failed`
+- **设备页与命令补充**
+  - 设备页显示固件版本、运行时间、SD 剩余/总容量、RTC、电池、温湿度、显示状态以及当前模式和刷新间隔
+  - 串口新增 `version`、`uptime`、`df` 命令；`status` 同步输出固件版本、运行时间、SD 容量和设置保存状态
+- **看门狗与错误恢复**
+  - 5 秒硬件看门狗；主循环、屏幕忙等待、SD 块读写、音频输出和长文件传输均定期喂狗
+  - 看门狗复位后可在 `status` 中看到 `Recovery: watchdog reset detected`
+  - I2C 改用带超时的读写，失败时执行总线 9 脉冲恢复并重试一次；SD 读写失败后自动卸载并重新挂载卡；屏幕刷新超时后断电，下次重试从头初始化
 
-> 说明：低功耗目前使用 AON timer + WFI 轻量休眠；如果后续需要更长续航，可以继续升级到 RP2350 dormant 模式。音频输出引脚按官方图配置（MCLK=GPIO3、BCLK=GPIO4、LRCK=GPIO5、DOUT=GPIO1、PA=GPIO0）。
+> 说明：音频输出引脚按官方图配置（MCLK=GPIO3、BCLK=GPIO4、LRCK=GPIO5、DOUT=GPIO1、PA=GPIO0）。
 
 
 
@@ -134,15 +150,17 @@ clients/waveshare-rp2350/
 - 顶部日期增加星期：`2026-12-20 Sun`
 - 时间上方新增农历一行（始终显示中文农历）：例如 `农历 十一月十二`，闰月带 `闰` 前缀
 - 日历页面底部如果 SD 卡有 `/schedule.txt` 且存在未来日程，会显示最近一条：`D-12 Christmas`
+- 日历页长按进入月份浏览：短按下月、长按上月、双击返回当前月；有日程的日期下方显示小圆点
 
 日程文件格式（`/schedule.txt`，一行一条）：
 
 ```text
 2026-12-25 Christmas
 2027-01-01 New Year
+12-25 Christmas
 ```
 
-日期后跟空格和标题；标题显示宽度超过 180px 时自动截断。
+`YYYY-MM-DD 标题` 为一次性日程，`MM-DD 标题` 为每年重复日程；`#` 开头为注释。标题显示宽度超过 180px 时自动截断。
 
 ### 新模式
 
@@ -151,4 +169,4 @@ clients/waveshare-rp2350/
 - `mode calendar`：当前月份日历，高亮今天
 - `mode trend`：读取 `/logs/env.csv`，显示最近最多 96 条温度/湿度趋势曲线
 
-PWR 短按会按 `clock -> calendar -> books -> vocab -> photos -> settings -> device -> trend -> clock` 循环，第一次短按直接进入日历页。
+PWR 短按会按 `clock -> calendar -> books -> trend -> device -> settings -> clock` 循环，第一次短按直接进入日历页。

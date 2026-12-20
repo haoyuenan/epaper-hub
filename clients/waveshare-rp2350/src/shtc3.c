@@ -1,9 +1,12 @@
 #include "shtc3.h"
 #include "board_pins.h"
 #include "battery.h"
+#include "rtc.h"
 #include "hardware/i2c.h"
 #include <math.h>
 #include <stdint.h>
+
+#define SHTC3_TIMEOUT_US 20000
 
 static uint8_t crc8(const uint8_t *data, int len) {
     uint8_t crc = 0xFF;
@@ -16,7 +19,7 @@ static uint8_t crc8(const uint8_t *data, int len) {
 
 static bool shtc3_write_cmd(uint16_t cmd) {
     uint8_t b[2] = {(uint8_t)(cmd >> 8), (uint8_t)cmd};
-    return i2c_write_blocking(I2C_INST, SHTC3_ADDR, b, 2, false) == 2;
+    return i2c_write_timeout_us(I2C_INST, SHTC3_ADDR, b, 2, false, SHTC3_TIMEOUT_US) == 2;
 }
 
 // Saturation vapour pressure over liquid water (Magnus/Tetens, hPa).
@@ -35,16 +38,29 @@ static float saturation_vapour_pressure(float t_c) {
 #define RH_TRIM_USB               0.97f
 #define RH_TRIM_BATTERY           1.03f
 
-bool shtc3_read(int *temp_tenths, int *hum_tenths) {
-    uint8_t buf[6];
+static bool shtc3_read_once(uint8_t *buf) {
     if (!shtc3_write_cmd(0x3517)) return false; // wake up
     sleep_us(300);
     if (!shtc3_write_cmd(0x7866)) return false; // measure T first, no clock stretching, normal mode
     sleep_ms(20);
-    int rc = i2c_read_blocking(I2C_INST, SHTC3_ADDR, buf, 6, false);
+    int rc = i2c_read_timeout_us(I2C_INST, SHTC3_ADDR, buf, 6, false, SHTC3_TIMEOUT_US);
     shtc3_write_cmd(0xB098); // sleep
     if (rc != 6) return false;
     if (crc8(buf, 2) != buf[2] || crc8(buf + 3, 2) != buf[5]) return false;
+    return true;
+}
+
+bool shtc3_read(int *temp_tenths, int *hum_tenths) {
+    uint8_t buf[6];
+    bool ok = false;
+    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+        ok = shtc3_read_once(buf);
+        if (!ok) {
+            rtc_bus_recover();
+            sleep_ms(2);
+        }
+    }
+    if (!ok) return false;
     uint16_t raw_t = ((uint16_t)buf[0] << 8) | buf[1];
     uint16_t raw_h = ((uint16_t)buf[3] << 8) | buf[4];
 

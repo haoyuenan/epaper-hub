@@ -1,7 +1,10 @@
 #include "rtc.h"
 #include "board_pins.h"
 #include "hardware/i2c.h"
+#include "hardware/gpio.h"
 #include <string.h>
+
+#define I2C_TIMEOUT_US 20000
 
 static uint8_t bcd2dec(uint8_t v) { return (uint8_t)(((v >> 4) * 10) + (v & 0x0F)); }
 static uint8_t dec2bcd(uint8_t v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
@@ -14,10 +17,37 @@ void rtc_bus_init(void) {
     gpio_pull_up(PIN_I2C_SCL);
 }
 
+// Release a stuck I2C bus by clocking SCL nine times, then re-initialise it.
+void rtc_bus_recover(void) {
+    i2c_deinit(I2C_INST);
+    gpio_init(PIN_I2C_SDA);
+    gpio_set_dir(PIN_I2C_SDA, GPIO_IN);
+    gpio_pull_up(PIN_I2C_SDA);
+    gpio_init(PIN_I2C_SCL);
+    gpio_set_dir(PIN_I2C_SCL, GPIO_OUT);
+    gpio_put(PIN_I2C_SCL, 1);
+    sleep_us(5);
+    for (int i = 0; i < 9; i++) {
+        gpio_put(PIN_I2C_SCL, 0);
+        sleep_us(5);
+        gpio_put(PIN_I2C_SCL, 1);
+        sleep_us(5);
+    }
+    // STOP condition: SDA low while SCL high, then SDA high.
+    gpio_set_dir(PIN_I2C_SDA, GPIO_OUT);
+    gpio_put(PIN_I2C_SDA, 0);
+    sleep_us(5);
+    gpio_put(PIN_I2C_SCL, 1);
+    sleep_us(5);
+    gpio_put(PIN_I2C_SDA, 1);
+    sleep_us(5);
+    rtc_bus_init();
+}
+
 static bool reg_read(uint8_t reg, uint8_t *buf, size_t len) {
-    int rc = i2c_write_blocking(I2C_INST, PCF85063_ADDR, &reg, 1, true);
+    int rc = i2c_write_timeout_us(I2C_INST, PCF85063_ADDR, &reg, 1, true, I2C_TIMEOUT_US);
     if (rc != 1) return false;
-    rc = i2c_read_blocking(I2C_INST, PCF85063_ADDR, buf, len, false);
+    rc = i2c_read_timeout_us(I2C_INST, PCF85063_ADDR, buf, len, false, I2C_TIMEOUT_US);
     return rc == (int)len;
 }
 
@@ -26,7 +56,7 @@ static bool reg_write(uint8_t reg, const uint8_t *buf, size_t len) {
     if (len + 1 > sizeof(tmp)) return false;
     tmp[0] = reg;
     memcpy(tmp + 1, buf, len);
-    return i2c_write_blocking(I2C_INST, PCF85063_ADDR, tmp, len + 1, false) == (int)(len + 1);
+    return i2c_write_timeout_us(I2C_INST, PCF85063_ADDR, tmp, len + 1, false, I2C_TIMEOUT_US) == (int)(len + 1);
 }
 
 static bool valid_date(int year, int mon, int day) {
@@ -39,7 +69,10 @@ static bool valid_date(int year, int mon, int day) {
 
 bool rtc_get_time(struct tm *tm_out) {
     uint8_t b[7];
-    if (!reg_read(0x04, b, sizeof(b))) return false;
+    if (!reg_read(0x04, b, sizeof(b))) {
+        rtc_bus_recover();
+        if (!reg_read(0x04, b, sizeof(b))) return false;
+    }
     if (b[0] & 0x80) return false; // oscillator stop flag
     int sec = bcd2dec(b[0] & 0x7F);
     int min = bcd2dec(b[1] & 0x7F);
@@ -82,5 +115,7 @@ bool rtc_set_time(int year, int mon, int day, int hour, int min, int sec) {
     b[5] = dec2bcd((uint8_t)mon) & 0x1F;
     b[6] = dec2bcd((uint8_t)(year % 100));
     (void)t;
+    if (reg_write(0x04, b, sizeof(b))) return true;
+    rtc_bus_recover();
     return reg_write(0x04, b, sizeof(b));
 }

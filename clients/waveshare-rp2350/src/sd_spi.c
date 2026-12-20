@@ -2,6 +2,7 @@
 #include "board_pins.h"
 #include "hardware/spi.h"
 #include "hardware/gpio.h"
+#include "hardware/watchdog.h"
 #include "pico/time.h"
 #include <string.h>
 
@@ -31,6 +32,7 @@ static uint8_t cmd(uint8_t c, uint32_t arg) {
         r = xfer(0xFF);
         if (!(r & 0x80)) break;
     }
+    watchdog_update();
     return r;
 }
 
@@ -42,6 +44,7 @@ static void end_cmd(void) {
 static bool wait_token(uint8_t token, uint32_t timeout_ms) {
     uint64_t deadline = time_us_64() + (uint64_t)timeout_ms * 1000ull;
     while (time_us_64() < deadline) {
+        watchdog_update();
         uint8_t r = xfer(0xFF);
         if (r == token) return true;
         if (r != 0xFF) return false;
@@ -52,6 +55,7 @@ static bool wait_token(uint8_t token, uint32_t timeout_ms) {
 static bool wait_ready(uint32_t timeout_ms) {
     uint64_t deadline = time_us_64() + (uint64_t)timeout_ms * 1000ull;
     while (time_us_64() < deadline) {
+        watchdog_update();
         if (xfer(0xFF) == 0xFF) return true;
     }
     return false;
@@ -92,6 +96,7 @@ bool sd_spi_init(void) {
 
     bool ok = false;
     for (int i = 0; i < 1000; i++) {
+        watchdog_update();
         r = cmd(55, 0); end_cmd();
         if (r != 0x01 && r != 0x00) continue;
         r = cmd(41, v2 ? 0x40000000u : 0);
@@ -148,22 +153,23 @@ bool sd_spi_read(uint32_t sector, uint8_t *buf) {
     if (!s_ready) return false;
     uint32_t arg = s_block_addr ? sector : sector * 512u;
     uint8_t r = cmd(17, arg);
-    if (r != 0x00) { end_cmd(); return false; }
+    if (r != 0x00) { end_cmd(); s_ready = false; return false; }
     bool ok = wait_token(0xFE, 500);
     if (ok) {
         spi_read_blocking(SD_SPI, 0xFF, buf, 512);
         xfer(0xFF); xfer(0xFF);
     }
     end_cmd();
+    if (!ok) s_ready = false;
     return ok;
 }
 
 bool sd_spi_write(uint32_t sector, const uint8_t *buf) {
     if (!s_ready) return false;
-    if (!wait_ready(500)) return false;
+    if (!wait_ready(500)) { s_ready = false; return false; }
     uint32_t arg = s_block_addr ? sector : sector * 512u;
     uint8_t r = cmd(24, arg);
-    if (r != 0x00) { end_cmd(); return false; }
+    if (r != 0x00) { end_cmd(); s_ready = false; return false; }
     xfer(0xFF); xfer(0xFF);
     xfer(0xFE);
     spi_write_blocking(SD_SPI, buf, 512);
@@ -173,5 +179,6 @@ bool sd_spi_write(uint32_t sector, const uint8_t *buf) {
     cs(true);
     xfer(0xFF);
     wait_ready(1000);
+    if (!ok) s_ready = false;
     return ok;
 }

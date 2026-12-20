@@ -4,6 +4,7 @@
 #include "ff.h"
 #include "sd_spi.h"
 #include "pico/time.h"
+#include "hardware/watchdog.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -25,6 +26,13 @@ int media_mount_fresh(void) {
 
 static uint32_t s_last_probe_ms = 0;
 int media_card_result(void) {
+    // If the SD driver dropped out (timeout/read error), invalidate the FatFs
+    // mount so the next access reinitialises the card.
+    if (s_mounted && !sd_spi_ready()) {
+        f_mount(NULL, "0:", 0);
+        s_mounted = false;
+        s_last_probe_ms = 0;
+    }
     if (s_mounted) return FR_OK;
     uint32_t now = to_ms_since_boot(get_absolute_time());
     if (s_fr != FR_OK && s_last_probe_ms && (uint32_t)(now - s_last_probe_ms) < 5000u) return s_fr;
@@ -38,11 +46,23 @@ bool media_card_ok(void) {
     return media_card_result() == FR_OK;
 }
 
+bool media_sd_space(uint64_t *free_bytes, uint64_t *total_bytes) {
+    if (media_card_result() != FR_OK) return false;
+    DWORD fre_clust = 0;
+    FATFS *fs = NULL;
+    if (f_getfree("0:", &fre_clust, &fs) != FR_OK || !fs) return false;
+    uint64_t unit = (uint64_t)fs->csize * 512ull;
+    if (free_bytes) *free_bytes = (uint64_t)fre_clust * unit;
+    if (total_bytes) *total_bytes = (uint64_t)(fs->n_fatent - 2) * unit;
+    return true;
+}
+
 static bool read_all(const char *path, char *buf, size_t cap, size_t *out_len) {
     FIL f;
     if (f_open(&f, path, FA_READ) != FR_OK) return false;
     size_t total = 0;
     while (total + 1 < cap) {
+        watchdog_update();
         UINT br = 0;
         if (f_read(&f, buf + total, (UINT)(cap - 1 - total), &br) != FR_OK) { f_close(&f); return false; }
         if (br == 0) break;

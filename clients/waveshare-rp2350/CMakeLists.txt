@@ -50,6 +50,7 @@ target_link_libraries(epaper_hub_rp2350
     hardware_pio
     hardware_adc
     hardware_irq
+    hardware_watchdog
 )
 
 pico_enable_stdio_usb(epaper_hub_rp2350 1)

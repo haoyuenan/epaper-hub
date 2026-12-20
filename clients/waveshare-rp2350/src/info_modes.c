@@ -83,46 +83,100 @@ static void solar_to_lunar(int y, int m, int d, int *ly, int *lm, int *ld, bool 
 }
 
 // ---------- schedule file (/schedule.txt) ----------
-// Lines: YYYY-MM-DD event title
-static bool schedule_next_event(const struct tm *now, char *out, size_t cap) {
+// Lines: YYYY-MM-DD event title (one-off) or MM-DD event title (yearly).
+// Lines starting with '#' are ignored.
+#define MAX_EVENTS 64
+#define EVENT_TITLE_MAX 72
+typedef struct {
+    bool yearly;
+    int year;
+    int month;
+    int day;
+    char title[EVENT_TITLE_MAX];
+} sched_event_t;
+static sched_event_t s_events[MAX_EVENTS];
+static int s_event_count = 0;
+
+static void trim_trailing(char *s) {
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = 0;
+}
+
+static bool schedule_load(void) {
+    s_event_count = 0;
     if (media_card_result() != FR_OK) return false;
     FIL f;
     if (f_open(&f, "0:/schedule.txt", FA_READ) != FR_OK) return false;
-    char buf[256];
-    long nowdays = days_from_civil(now->tm_year + 1900, (unsigned)(now->tm_mon + 1), (unsigned)now->tm_mday);
-    long best_diff = 999999;
-    char best[96] = {0};
-    while (f_gets(buf, sizeof(buf), &f)) {
-        int y, mo, d, pos = 0;
-        if (sscanf(buf, "%4d-%2d-%2d %n", &y, &mo, &d, &pos) >= 3 && pos > 0) {
-            if (mo < 1 || mo > 12 || d < 1 || d > 31) continue;
-            long diff = days_from_civil(y, (unsigned)mo, (unsigned)d) - nowdays;
-            if (diff < 0 || diff > 3650) continue;
-            char *title = buf + pos;
-            size_t n = strlen(title);
-            while (n && (title[n-1] == '\n' || title[n-1] == '\r' || title[n-1] == ' ' || title[n-1] == '\t')) title[--n] = 0;
-            if (!title[0]) continue;
-            if (diff < best_diff) {
-                best_diff = diff;
-                snprintf(best, sizeof(best), "%s", title);
-                if (diff == 0) break;
-            }
+    char buf[160];
+    while (s_event_count < MAX_EVENTS && f_gets(buf, sizeof(buf), &f)) {
+        char *p = buf;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '\n' || *p == '\r' || *p == '#') continue;
+        int y = 0, mo = 0, d = 0, pos = 0;
+        bool yearly = false;
+        if (sscanf(p, "%4d-%2d-%2d %n", &y, &mo, &d, &pos) == 3 && pos > 0) {
+            if (y < 1970 || y > 2099) continue;
+            if (mo < 1 || mo > 12 || d < 1 || d > days_in_month(y, mo)) continue;
+        } else if (sscanf(p, "%2d-%2d %n", &mo, &d, &pos) == 2 && pos > 0) {
+            yearly = true;
+            if (mo < 1 || mo > 12 || d < 1 || d > days_in_month(2024, mo)) continue;
+        } else {
+            continue;
         }
+        char *title = p + pos;
+        trim_trailing(title);
+        if (!title[0]) continue;
+        sched_event_t *e = &s_events[s_event_count++];
+        e->yearly = yearly;
+        e->year = yearly ? 0 : y;
+        e->month = mo;
+        e->day = d;
+        snprintf(e->title, sizeof(e->title), "%s", title);
     }
     f_close(&f);
-    if (best_diff == 999999) return false;
-    char line[96];
-    snprintf(line, sizeof(line), "D-%ld %s", best_diff, best);
-    // Truncate UTF-8 text to fit 200 px at font 2.
-    char fit[96] = {0};
+    return true;
+}
+
+static bool event_next_occurrence(const sched_event_t *e, int today_y, long today_days, long *diff_out) {
+    if (!e->yearly) {
+        if (e->year < today_y) return false;
+        long diff = days_from_civil(e->year, (unsigned)e->month, (unsigned)e->day) - today_days;
+        if (diff < 0 || diff > 3650) return false;
+        *diff_out = diff;
+        return true;
+    }
+    for (int y = today_y; y <= today_y + 8; y++) {
+        if (e->day > days_in_month(y, e->month)) continue; // future Feb 29
+        long diff = days_from_civil(y, (unsigned)e->month, (unsigned)e->day) - today_days;
+        if (diff < 0) continue;
+        if (diff > 3650) return false;
+        *diff_out = diff;
+        return true;
+    }
+    return false;
+}
+
+static bool schedule_next_event_loaded(const struct tm *now, char *out, size_t cap) {
+    int today_y = now->tm_year + 1900;
+    long today_days = days_from_civil(today_y, (unsigned)(now->tm_mon + 1), (unsigned)now->tm_mday);
+    long best_diff = 999999;
+    const char *best_title = NULL;
+    for (int i = 0; i < s_event_count; i++) {
+        long diff = 0;
+        if (!event_next_occurrence(&s_events[i], today_y, today_days, &diff)) continue;
+        if (diff < best_diff) {
+            best_diff = diff;
+            best_title = s_events[i].title;
+            if (diff == 0) break;
+        }
+    }
+    if (!best_title) return false;
     char prefix[24];
     snprintf(prefix, sizeof(prefix), "D-%ld ", best_diff);
+    char fit[96];
     snprintf(fit, sizeof(fit), "%s", prefix);
-    const char *p = best;
+    const char *p = best_title;
     uint32_t cp;
-    // Simpler: rebuild from prefix + first N codepoints while width <= 180.
-    snprintf(fit, sizeof(fit), "%s", prefix);
-    p = best;
     while (*p) {
         const char *before = p;
         ui_utf8_next(&p, &cp);
@@ -138,6 +192,15 @@ static bool schedule_next_event(const struct tm *now, char *out, size_t cap) {
     }
     snprintf(out, cap, "%s", fit);
     return true;
+}
+
+static bool day_has_event(int year, int month, int day) {
+    for (int i = 0; i < s_event_count; i++) {
+        const sched_event_t *e = &s_events[i];
+        if (e->month != month || e->day != day) continue;
+        if (e->yearly || e->year == year) return true;
+    }
+    return false;
 }
 
 static const char *const k_lunar_months_cn[13] = {
@@ -181,40 +244,96 @@ static void draw_rect(int x, int y, int w, int h) {
     }
 }
 
-void info_calendar_render(void) {
+static void fill_rect(int x, int y, int w, int h) {
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            ui_set_pixel(x + i, y + j, true);
+}
+
+static bool s_view_valid = false;
+static int s_view_year = 0, s_view_month = 0;
+
+void info_calendar_reset(void) {
+    s_view_valid = false;
+}
+
+void info_calendar_step(int delta_months) {
+    struct tm t;
+    if (!rtc_get_time(&t)) return;
+    if (!s_view_valid) {
+        s_view_year = t.tm_year + 1900;
+        s_view_month = t.tm_mon + 1;
+        s_view_valid = true;
+    }
+    int y = s_view_year, m = s_view_month + delta_months;
+    while (m < 1) { m += 12; y--; }
+    while (m > 12) { m -= 12; y++; }
+    if (y < 1970 || y > 2099) return;
+    s_view_year = y;
+    s_view_month = m;
+}
+
+void info_calendar_view(int *year, int *month) {
+    struct tm t;
+    if (!s_view_valid && rtc_get_time(&t)) {
+        s_view_year = t.tm_year + 1900;
+        s_view_month = t.tm_mon + 1;
+        s_view_valid = true;
+    }
+    if (year) *year = s_view_year;
+    if (month) *month = s_view_month;
+}
+
+void info_calendar_render(bool week_starts_monday, bool browsing) {
     struct tm t;
     if (!rtc_get_time(&t)) {
         ui_draw_text_centered(80, 2, "Clock not set");
         ui_draw_footer("短按切换 双击返回");
         return;
     }
-    int year = t.tm_year + 1900;
-    int month = t.tm_mon + 1;
+    int today_y = t.tm_year + 1900;
+    int today_m = t.tm_mon + 1;
     int today = t.tm_mday;
+    if (!s_view_valid) {
+        s_view_year = today_y;
+        s_view_month = today_m;
+        s_view_valid = true;
+    }
+    int year = s_view_year;
+    int month = s_view_month;
+    bool is_current = (year == today_y && month == today_m);
     char title[24];
     snprintf(title, sizeof(title), "%04d-%02d", year, month);
     ui_draw_text_centered(30, 2, title);
-    static const char *const wd_cn[7] = {"日", "一", "二", "三", "四", "五", "六"};
+    static const char *const wd_cn_sun[7] = {"日", "一", "二", "三", "四", "五", "六"};
+    static const char *const wd_cn_mon[7] = {"一", "二", "三", "四", "五", "六", "日"};
+    const char *const *wd_cn = week_starts_monday ? wd_cn_mon : wd_cn_sun;
     for (int c = 0; c < 7; c++) {
         ui_draw_text(5 + c * 27 + 7, 48, 2, wd_cn[c]);
     }
     int first_wday = weekday_from_civil(year, (unsigned)month, 1);
     int dim = days_in_month(year, month);
-    int col = first_wday, row = 0;
+    int col = week_starts_monday ? (first_wday + 6) % 7 : first_wday, row = 0;
+    schedule_load();
     for (int day = 1; day <= dim; day++) {
         int cx = 5 + col * 27;
         int cy = 66 + row * 18;
-        if (day == today) draw_rect(cx, cy, 26, 16);
+        if (is_current && day == today) draw_rect(cx, cy, 26, 16);
         char num[4];
         snprintf(num, sizeof(num), "%d", day);
         int dx = cx + (day >= 10 ? 2 : 8);
         ui_draw_text(dx, cy + 1, 2, num);
+        if (day_has_event(year, month, day)) fill_rect(cx + 11, cy + 16, 4, 2);
         col++;
         if (col >= 7) { col = 0; row++; }
     }
-    char ev[96];
-    if (schedule_next_event(&t, ev, sizeof(ev))) ui_draw_footer(ev);
-    else ui_draw_footer("短按切换 双击返回");
+    if (browsing) {
+        ui_draw_footer("短按下月 长按上月 双击返回");
+    } else {
+        char ev[96];
+        if (schedule_next_event_loaded(&t, ev, sizeof(ev))) ui_draw_footer(ev);
+        else ui_draw_footer("长按翻月 双击返回");
+    }
 }
 
 // ---------- trend page ----------

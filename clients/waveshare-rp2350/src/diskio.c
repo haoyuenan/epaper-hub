@@ -1,6 +1,7 @@
 #include "ff.h"
 #include "diskio.h"
 #include "sd_spi.h"
+#include "hardware/watchdog.h"
 
 DSTATUS disk_status(BYTE pdrv) {
     if (pdrv != 0) return STA_NOINIT;
@@ -16,6 +17,7 @@ DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count) {
     if (pdrv != 0) return RES_PARERR;
     if (!sd_spi_ready()) return RES_NOTRDY;
     for (UINT i = 0; i < count; i++) {
+        watchdog_update();
         if (!sd_spi_read((uint32_t)(sector + i), buff + (i * 512u))) return RES_ERROR;
     }
     return RES_OK;
@@ -25,6 +27,7 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
     if (pdrv != 0) return RES_PARERR;
     if (!sd_spi_ready()) return RES_NOTRDY;
     for (UINT i = 0; i < count; i++) {
+        watchdog_update();
         if (!sd_spi_write((uint32_t)(sector + i), buff + (i * 512u))) return RES_ERROR;
     }
     return RES_OK;

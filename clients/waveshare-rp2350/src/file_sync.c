@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "hardware/watchdog.h"
 
 static void normalize_path(const char *arg, char *out, size_t cap) {
     while (*arg == ' ') arg++;
@@ -51,6 +52,7 @@ static bool do_cat(const char *arg) {
     UINT br = 0;
     bool first = true;
     while (f_read(&f, buf, sizeof(buf), &br) == FR_OK && br > 0) {
+        watchdog_update();
         if (first) { printf("-----BEGIN FILE-----\n"); first = false; }
         fwrite(buf, 1, br, stdout);
     }
@@ -94,6 +96,7 @@ static bool do_send(const char *arg) {
     char buf[512];
     UINT br = 0;
     while (f_read(&f, buf, sizeof(buf), &br) == FR_OK && br > 0) {
+        watchdog_update();
         fwrite(buf, 1, br, stdout);
     }
     fflush(stdout);
@@ -121,6 +124,7 @@ static bool do_recv(const char *arg) {
     char chunk[512];
     size_t chunk_len = 0;
     while (got < size) {
+        watchdog_update();
         int c = getchar_timeout_us(2000000);
         if (c < 0) { ok = false; break; }
         chunk[chunk_len++] = (char)(uint8_t)c;

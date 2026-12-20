@@ -7,6 +7,7 @@
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
 #include "pico/time.h"
+#include "hardware/watchdog.h"
 
 static bool s_audio_ready = false;
 
@@ -58,5 +59,31 @@ void audio_beep(uint32_t freq_hz, uint32_t duration_ms) {
         int16_t s = ((i % period) < (period / 2)) ? 7000 : -7000;
         int32_t word = (int32_t)s * 65536;
         pio_sm_put_blocking(pico_audio.pio_2, pico_audio.sm_dout, word);
+        if ((i & 0x3FFu) == 0) watchdog_update();
+    }
+}
+
+void audio_play_twinkle(void) {
+    enum { C4 = 262, D4 = 294, E4 = 330, F4 = 349, G4 = 392, A4 = 440 };
+    static const uint16_t melody[] = {
+        C4, C4, G4, G4, A4, A4, G4, 0,
+        F4, F4, E4, E4, D4, D4, C4, 0,
+        G4, G4, F4, F4, E4, E4, D4, 0,
+        G4, G4, F4, F4, E4, E4, D4, 0,
+        C4, C4, G4, G4, A4, A4, G4, 0,
+        F4, F4, E4, E4, D4, D4, C4, 0,
+    };
+    for (size_t i = 0; i < sizeof(melody) / sizeof(melody[0]); i++) {
+        if (melody[i] == 0) {
+            // Long note at the end of each phrase (twice a normal beat).
+            sleep_ms(180);
+        } else {
+            // Merge the following long-note marker into one held note.
+            uint32_t dur = (i + 1 < sizeof(melody) / sizeof(melody[0]) && melody[i + 1] == 0) ? 520 : 260;
+            audio_beep(melody[i], dur);
+            sleep_ms(25);
+            if (dur == 520 && i + 1 < sizeof(melody) / sizeof(melody[0])) i++;
+        }
+        watchdog_update();
     }
 }

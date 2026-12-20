@@ -4,6 +4,7 @@
 #include "board_pins.h"
 #include "hardware/spi.h"
 #include "hardware/gpio.h"
+#include "hardware/watchdog.h"
 #include "pico/time.h"
 #include <string.h>
 
@@ -57,9 +58,15 @@ static void epd_cs(bool active) { gpio_put(PIN_EPD_CS, active ? 0 : 1); } // act
 static void epd_dc(bool data) { gpio_put(PIN_EPD_DC, data ? 1 : 0); }
 static void epd_rst(bool level) { gpio_put(PIN_EPD_RST, level ? 1 : 0); }
 
+static bool s_powered = false;
+static bool s_partial_ready = false;
+
 void bsp_epd_power(bool on) {
     gpio_put(PIN_EPD_PWR, on ? 0 : 1); // active low
+    s_powered = on;
 }
+
+bool bsp_epd_powered(void) { return s_powered; }
 
 static void epd_spi_write(const uint8_t *buf, size_t len) {
     spi_write_blocking(EPD_SPI, buf, len);
@@ -81,6 +88,7 @@ static bool epd_wait_busy(uint32_t timeout_ms) {
     uint64_t deadline = time_us_64() + (uint64_t)timeout_ms * 1000ull;
     while (gpio_get(PIN_EPD_BUSY)) {
         if (time_us_64() >= deadline) return false;
+        watchdog_update();
         sleep_us(200);
     }
     return true;
@@ -177,6 +185,7 @@ bool bsp_epd_init(void) {
     gpio_set_function(PIN_EPD_MOSI, GPIO_FUNC_SPI);
     bsp_epd_power(true);
     sleep_ms(10);
+    s_partial_ready = false;
     return epd_init_full();
 }
 
@@ -187,6 +196,11 @@ bool bsp_epd_clear(void) {
 }
 
 bool bsp_epd_display(const uint8_t *image) {
+    s_partial_ready = false;
+    if (!s_powered) {
+        bsp_epd_power(true);
+        sleep_ms(10);
+    }
     if (!epd_init_full()) return false;
     epd_write_ram(0x24, image);
     epd_write_ram(0x26, image);
@@ -194,13 +208,20 @@ bool bsp_epd_display(const uint8_t *image) {
 }
 
 bool bsp_epd_display_partial(const uint8_t *image) {
-    if (!epd_init_partial()) return false;
+    // Partial updates need the panel powered and initialized from a full frame.
+    if (!s_powered) return bsp_epd_display(image);
+    if (!s_partial_ready) {
+        if (!epd_init_partial()) return false;
+        s_partial_ready = true;
+    }
     epd_write_ram(0x24, image);
     return epd_turn_on_partial();
 }
 
 void bsp_epd_shutdown(void) {
+    if (!s_powered) return;
     epd_send_cmd(0x10); epd_send_data(0x01);
     sleep_ms(100);
     bsp_epd_power(false);
+    s_partial_ready = false;
 }
