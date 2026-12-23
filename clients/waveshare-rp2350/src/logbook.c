@@ -4,6 +4,7 @@
 #include "rtc.h"
 #include "media.h"
 #include "ff.h"
+#include "pico/time.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>

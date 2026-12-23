@@ -3,9 +3,6 @@
 #include <stddef.h>
 #include <time.h>
 
-// Fill the clock sub-line with the Chinese lunar date, e.g. "农历 十一月十二".
-void info_clock_subline(const struct tm *t, char *out, size_t cap);
-
 // Calendar month browsing. reset() returns to the current month; step()
 // moves the viewed month (+1/-1); view() reports the viewed year/month.
 void info_calendar_reset(void);

@@ -1,5 +1,5 @@
 #include "info_modes.h"
-#include "lunar_table.h"
+#include "lunar.h"
 #include "board_pins.h"
 #include "ui.h"
 #include "rtc.h"
@@ -9,78 +9,6 @@
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
-
-// ---------- civil / lunar calendar ----------
-static long days_from_civil(int y, unsigned m, unsigned d) {
-    y -= m <= 2;
-    const int era = (y >= 0 ? y : y - 399) / 400;
-    const unsigned yoe = (unsigned)(y - era * 400);
-    const unsigned doy = (153u * (m + (m > 2 ? -3 : 9)) + 2u) / 5u + d - 1u;
-    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    return (long)era * 146097L + (long)doe - 719468L;
-}
-
-static int weekday_from_civil(int y, unsigned m, unsigned d) {
-    long days = days_from_civil(y, m, d);
-    // 1970-01-01 was Thursday (4); 0 = Sunday
-    long w = (days + 4) % 7;
-    if (w < 0) w += 7;
-    return (int)w;
-}
-
-static int days_in_month(int y, int m) {
-    static const int mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
-    int d = mdays[m - 1];
-    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) d = 29;
-    return d;
-}
-
-static int lunar_leap_month(int y) { return (int)(k_lunar_info[y - 1900] & 0x0F); }
-static int lunar_leap_days(int y) {
-    if (!lunar_leap_month(y)) return 0;
-    return (k_lunar_info[y - 1900] & 0x10000u) ? 30 : 29;
-}
-static int lunar_month_days(int y, int m) {
-    return (k_lunar_info[y - 1900] & (0x10000u >> m)) ? 30 : 29;
-}
-static int lunar_year_days(int y) {
-    int sum = 348;
-    for (uint32_t mask = 0x8000u; mask > 0x8u; mask >>= 1) {
-        if (k_lunar_info[y - 1900] & mask) sum++;
-    }
-    return sum + lunar_leap_days(y);
-}
-
-static void solar_to_lunar(int y, int m, int d, int *ly, int *lm, int *ld, bool *is_leap) {
-    long offset = days_from_civil(y, (unsigned)m, (unsigned)d) - days_from_civil(1900, 1, 31);
-    int i, temp = 0;
-    for (i = 1900; i < 2101 && offset > 0; i++) {
-        temp = lunar_year_days(i);
-        offset -= temp;
-    }
-    if (offset < 0) { offset += temp; i--; }
-    int year = i;
-    int leap = lunar_leap_month(year);
-    bool leap_flag = false;
-    for (i = 1; i < 13 && offset > 0; i++) {
-        if (leap > 0 && i == leap + 1 && !leap_flag) {
-            --i; leap_flag = true; temp = lunar_leap_days(year);
-        } else {
-            temp = lunar_month_days(year, i);
-        }
-        if (leap_flag && i == leap + 1) leap_flag = false;
-        offset -= temp;
-    }
-    if (offset == 0 && leap > 0 && i == leap + 1) {
-        if (leap_flag) leap_flag = false;
-        else { leap_flag = true; --i; }
-    }
-    if (offset < 0) { offset += temp; --i; }
-    *ly = year;
-    *lm = i;
-    *ld = (int)offset + 1;
-    *is_leap = leap_flag;
-}
 
 // ---------- schedule file (/schedule.txt) ----------
 // Lines: YYYY-MM-DD event title (one-off) or MM-DD event title (yearly).
@@ -116,10 +44,10 @@ static bool schedule_load(void) {
         bool yearly = false;
         if (sscanf(p, "%4d-%2d-%2d %n", &y, &mo, &d, &pos) == 3 && pos > 0) {
             if (y < 1970 || y > 2099) continue;
-            if (mo < 1 || mo > 12 || d < 1 || d > days_in_month(y, mo)) continue;
+            if (mo < 1 || mo > 12 || d < 1 || d > civil_days_in_month(y, mo)) continue;
         } else if (sscanf(p, "%2d-%2d %n", &mo, &d, &pos) == 2 && pos > 0) {
             yearly = true;
-            if (mo < 1 || mo > 12 || d < 1 || d > days_in_month(2024, mo)) continue;
+            if (mo < 1 || mo > 12 || d < 1 || d > civil_days_in_month(2024, mo)) continue;
         } else {
             continue;
         }
@@ -140,14 +68,14 @@ static bool schedule_load(void) {
 static bool event_next_occurrence(const sched_event_t *e, int today_y, long today_days, long *diff_out) {
     if (!e->yearly) {
         if (e->year < today_y) return false;
-        long diff = days_from_civil(e->year, (unsigned)e->month, (unsigned)e->day) - today_days;
+        long diff = civil_days_from(e->year, (unsigned)e->month, (unsigned)e->day) - today_days;
         if (diff < 0 || diff > 3650) return false;
         *diff_out = diff;
         return true;
     }
     for (int y = today_y; y <= today_y + 8; y++) {
-        if (e->day > days_in_month(y, e->month)) continue; // future Feb 29
-        long diff = days_from_civil(y, (unsigned)e->month, (unsigned)e->day) - today_days;
+        if (e->day > civil_days_in_month(y, e->month)) continue; // future Feb 29
+        long diff = civil_days_from(y, (unsigned)e->month, (unsigned)e->day) - today_days;
         if (diff < 0) continue;
         if (diff > 3650) return false;
         *diff_out = diff;
@@ -158,7 +86,7 @@ static bool event_next_occurrence(const sched_event_t *e, int today_y, long toda
 
 static bool schedule_next_event_loaded(const struct tm *now, char *out, size_t cap) {
     int today_y = now->tm_year + 1900;
-    long today_days = days_from_civil(today_y, (unsigned)(now->tm_mon + 1), (unsigned)now->tm_mday);
+    long today_days = civil_days_from(today_y, (unsigned)(now->tm_mon + 1), (unsigned)now->tm_mday);
     long best_diff = 999999;
     const char *best_title = NULL;
     for (int i = 0; i < s_event_count; i++) {
@@ -201,35 +129,6 @@ static bool day_has_event(int year, int month, int day) {
         if (e->yearly || e->year == year) return true;
     }
     return false;
-}
-
-static const char *const k_lunar_months_cn[13] = {
-    "", "正月", "二月", "三月", "四月", "五月", "六月",
-    "七月", "八月", "九月", "十月", "十一月", "十二月"
-};
-static const char *const k_cn_digits[11] = {
-    "", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"
-};
-
-static void lunar_day_cn(int d, char *out, size_t cap) {
-    if (d >= 1 && d <= 10) snprintf(out, cap, "初%s", k_cn_digits[d]);
-    else if (d >= 11 && d <= 19) snprintf(out, cap, "十%s", k_cn_digits[d - 10]);
-    else if (d == 20) snprintf(out, cap, "二十");
-    else if (d >= 21 && d <= 29) snprintf(out, cap, "廿%s", k_cn_digits[d - 20]);
-    else if (d == 30) snprintf(out, cap, "三十");
-    else snprintf(out, cap, "%d", d);
-}
-
-void info_clock_subline(const struct tm *t, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    out[0] = 0;
-    int ly, lm, ld;
-    bool leap = false;
-    solar_to_lunar(t->tm_year + 1900, t->tm_mon + 1, t->tm_mday, &ly, &lm, &ld, &leap);
-    if (ly < 1900 || ly > 2100 || lm < 1 || lm > 12) { out[0] = 0; return; }
-    char day[12];
-    lunar_day_cn(ld, day, sizeof(day));
-    snprintf(out, cap, "农历 %s%s%s", leap ? "闰" : "", k_lunar_months_cn[lm], day);
 }
 
 // ---------- calendar page ----------
@@ -311,8 +210,8 @@ void info_calendar_render(bool week_starts_monday, bool browsing) {
     for (int c = 0; c < 7; c++) {
         ui_draw_text(5 + c * 27 + 7, 48, 2, wd_cn[c]);
     }
-    int first_wday = weekday_from_civil(year, (unsigned)month, 1);
-    int dim = days_in_month(year, month);
+    int first_wday = civil_weekday(year, (unsigned)month, 1);
+    int dim = civil_days_in_month(year, month);
     int col = week_starts_monday ? (first_wday + 6) % 7 : first_wday, row = 0;
     schedule_load();
     for (int day = 1; day <= dim; day++) {

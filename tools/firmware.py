@@ -10,13 +10,15 @@ import tempfile
 LEDGER = Path(__file__).resolve().parents[1] / "firmware-versions.json"
 X4 = "xteink-x4"
 WAVE = "waveshare-154"
+RP = "waveshare-rp2350"
+MODELS = (X4, WAVE, RP)
 
 
 def read(path=LEDGER):
     rows = json.loads(path.read_text())
     next_release = 4
     for patch, row in enumerate(rows, start=5):
-        if row["version"] != f"v0.9.{patch}" or row["model"] not in (X4, WAVE):
+        if row["version"] != f"v0.9.{patch}" or row["model"] not in MODELS:
             raise ValueError(f"Invalid firmware allocation at {patch}")
         if row["model"] == X4:
             if row["release"] != next_release:
@@ -56,7 +58,7 @@ def reserve(model, path=LEDGER):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("list", "reserve", "current"))
-    parser.add_argument("model", nargs="?", choices=(X4, WAVE))
+    parser.add_argument("model", nargs="?", choices=MODELS)
     args = parser.parse_args()
     if args.action == "list":
         for item in read():

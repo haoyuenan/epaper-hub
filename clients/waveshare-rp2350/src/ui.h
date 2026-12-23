@@ -1,7 +1,7 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include "board_pins.h"
 
 void ui_clear(void);
 uint8_t *ui_fb(void);

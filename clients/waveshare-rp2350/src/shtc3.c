@@ -1,7 +1,7 @@
 #include "shtc3.h"
 #include "board_pins.h"
 #include "battery.h"
-#include "rtc.h"
+#include "i2c_bus.h"
 #include "hardware/i2c.h"
 #include <math.h>
 #include <stdint.h>
@@ -56,7 +56,7 @@ bool shtc3_read(int *temp_tenths, int *hum_tenths) {
     for (int attempt = 0; attempt < 2 && !ok; attempt++) {
         ok = shtc3_read_once(buf);
         if (!ok) {
-            rtc_bus_recover();
+            i2c_bus_recover();
             sleep_ms(2);
         }
     }

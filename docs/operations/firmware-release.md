@@ -48,3 +48,7 @@ python3 clients/xteink-x4/package_release.py clients/xteink-x4/build/epaper-hub-
 ## 微雪 1.54
 
 在微雪区域上传 ESP32-S3 的 epaper_hub_v1.bin，页面从应用镜像读取版本，可选填更新说明。旧镜像若未嵌入规范版本号，需要重新构建后才能在新网关发布。单槽上限 0x1F0000 字节。沿用 data/ota/firmware.bin 与 meta.json，清除微雪发布不会删除 X4 发布。详见[微雪指南](../../clients/waveshare-154/README.md)。
+
+## 微雪 RP2350-ePaper-1.54
+
+RP2350 固件同样从共享台账分配版本（机型 `waveshare-rp2350`，当前 v0.9.23），构建时由 `clients/waveshare-rp2350/CMakeLists.txt` 读取。该机型暂未接入网关 OTA 与自动更新检查，发布通过 USB `picotool` 手工刷写，见[固件说明](../../clients/waveshare-rp2350/README.md)。

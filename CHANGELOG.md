@@ -5,6 +5,9 @@ All notable changes to **ePaper Hub** are documented here.
 ## [Unreleased]
 
 - Built a read-only X4 USB tool for firmware status, filtered logs and framebuffer capture.
+- Hardened the Waveshare RP2350-ePaper-1.54 firmware: auto-fitted wide UI text, bounded low-battery latch recovery with charger-only detection, grace-window and self-stopping alarms persisted across deep sleep, generation-checked atomic settings with scratch registers moved out of the bootcode range, and display retry backoff.
+- Fixed RP2350 log cadence across deep-sleep reboots, powered down audio after use, shortened no-card SD probes, enabled UTF-8 long file names, and switched battery percentage to a Li-ion curve.
+- Split RP2350 settings, alarm, I2C bus and lunar helpers into modules, removed dead vocabulary/photo code and duplicate vendor files, gated debug commands, and moved the RP2350 firmware version onto the shared ledger (v0.9.23) with host unit tests.
 
 ## [v0.9.22] - 2026-12-15
 

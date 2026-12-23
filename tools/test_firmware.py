@@ -11,11 +11,11 @@ class Versions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "versions.json"
             file.write_text("[]")
-            for model in [firmware.X4, firmware.WAVE, firmware.WAVE, firmware.X4]:
+            for model in [firmware.X4, firmware.WAVE, firmware.WAVE, firmware.X4, firmware.RP]:
                 firmware.reserve(model, file)
             rows = firmware.read(file)
-            self.assertEqual([r["version"] for r in rows], ["v0.9.5", "v0.9.6", "v0.9.7", "v0.9.8"])
-            self.assertEqual([r.get("release") for r in rows], [4, None, None, 5])
+            self.assertEqual([r["version"] for r in rows], ["v0.9.5", "v0.9.6", "v0.9.7", "v0.9.8", "v0.9.9"])
+            self.assertEqual([r.get("release") for r in rows], [4, None, None, 5, None])
             file.with_suffix(".lock").touch()
             with self.assertRaises(SystemExit):
                 firmware.reserve(firmware.WAVE, file)

@@ -1,5 +1,4 @@
 #pragma once
-#include "pico/stdlib.h"
 
 // Waveshare RP2350-ePaper-1.54 pin map
 #define EPD_WIDTH 200

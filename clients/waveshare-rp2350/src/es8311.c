@@ -25,7 +25,12 @@
 #include <string.h>
 #include <stdio.h>
 #include "es8311.h"
-#include "DEV_Config.h"
+#include "board_pins.h"
+#include "i2c_bus.h"
+#include "hardware/i2c.h"
+#include "pico/stdlib.h"
+
+#define ES8311_I2C_TIMEOUT_US 20000
 
 
 #ifndef BIT
@@ -177,14 +182,24 @@ static const struct _coeff_div coeff_div[] = {
 
 void es8311_write_reg(uint8_t reg_addr, uint8_t data)
 {
-    // return DEV_I2C_Write(ES8311_ADDR, reg_addr, data);
-    DEV_I2C_Write_Byte(SENSOR_I2C_PORT, ES8311_ADDR, reg_addr, data);
+    uint8_t buf[2] = {reg_addr, data};
+    if (i2c_write_timeout_us(I2C_INST, ES8311_ADDR, buf, 2, false, ES8311_I2C_TIMEOUT_US) != 2) {
+        i2c_bus_recover();
+        i2c_write_timeout_us(I2C_INST, ES8311_ADDR, buf, 2, false, ES8311_I2C_TIMEOUT_US);
+    }
 }
 
 uint8_t es8311_read_reg(uint8_t reg_addr)
 {
-    // return DEV_I2C_ReadByte(ES8311_ADDR, reg_addr);
-    return DEV_I2C_Read_Byte(SENSOR_I2C_PORT, ES8311_ADDR, reg_addr);
+    uint8_t val = 0;
+    if (i2c_write_timeout_us(I2C_INST, ES8311_ADDR, &reg_addr, 1, true, ES8311_I2C_TIMEOUT_US) != 1 ||
+        i2c_read_timeout_us(I2C_INST, ES8311_ADDR, &val, 1, false, ES8311_I2C_TIMEOUT_US) != 1) {
+        i2c_bus_recover();
+        if (i2c_write_timeout_us(I2C_INST, ES8311_ADDR, &reg_addr, 1, true, ES8311_I2C_TIMEOUT_US) == 1) {
+            i2c_read_timeout_us(I2C_INST, ES8311_ADDR, &val, 1, false, ES8311_I2C_TIMEOUT_US);
+        }
+    }
+    return val;
 }
 
 /*
@@ -351,7 +366,7 @@ void es8311_init(pico_audio_t pico_audio)
 {
     /* Reset ES8311 to its default */
     es8311_write_reg(ES8311_RESET_REG00, 0x1F);
-    DEV_Delay_ms(20);
+    sleep_ms(20);
     es8311_write_reg(ES8311_RESET_REG00, 0x00);
     es8311_write_reg(ES8311_RESET_REG00, 0x80); // Power-on command
 

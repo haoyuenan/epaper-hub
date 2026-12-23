@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "ui_font_data.h"
+#include "board_pins.h"
 #include <string.h>
 
 static uint8_t s_fb[EPD_BUF_SIZE];
