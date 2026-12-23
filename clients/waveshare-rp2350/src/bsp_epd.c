@@ -186,7 +186,9 @@ bool bsp_epd_init(void) {
     bsp_epd_power(true);
     sleep_ms(10);
     s_partial_ready = false;
-    return epd_init_full();
+    // The first bsp_epd_display()/bsp_epd_display_partial() performs the
+    // controller init for the requested mode, so do not run a full init here.
+    return true;
 }
 
 bool bsp_epd_clear(void) {

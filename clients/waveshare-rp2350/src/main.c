@@ -39,7 +39,7 @@
 #define FULL_REFRESH_EVERY 12
 #define SETTINGS_COUNT 6
 #define WATCHDOG_TIMEOUT_MS 5000
-#define LOW_BATTERY_VOLTAGE 3.40f
+#define LOW_BATTERY_VOLTAGE 3.30f
 
 static int g_mode = MODE_CLOCK;
 static bool g_active = false;
@@ -50,7 +50,8 @@ static bool g_temp_f = false;
 static bool g_week_mon = false;
 static bool g_partial_enabled = true;
 static bool g_lunar_enabled = true;
-static const int k_refresh_minutes[3] = {1, 3, 5};
+static const int k_refresh_minutes[] = {1, 3, 5, 15, 30, 60};
+#define REFRESH_OPTION_COUNT (int)(sizeof(k_refresh_minutes) / sizeof(k_refresh_minutes[0]))
 static const char *const k_mode_names[MODE_COUNT] = {"clock", "books", "trend", "device", "settings", "calendar"};
 static const char *const k_mode_titles[MODE_COUNT] = {"Clock", "Books", "Trend", "Device", "Settings", "Calendar"};
 static const int k_mode_cycle[MODE_COUNT] = {
@@ -65,6 +66,7 @@ static bool g_settings_saved_ok = true;
 static bool g_watchdog_recovered = false;
 static bool g_woke_from_dormant = false;
 static uint64_t s_next_batt_check_us = 0;
+static uint64_t g_awake_hold_until_us = 0;
 
 static void settings_save(void);
 
@@ -376,7 +378,7 @@ static void render_settings(void) {
                  (g_active && i == g_settings_cursor) ? "> " : "  ", names[i], val);
         ui_draw_text_centered(40 + i * 17, 2, line);
     }
-    ui_draw_text_centered(147, 1, g_settings_saved_ok ? "Saved to microSD" : "SD save failed");
+    ui_draw_text_centered(147, 1, g_settings_saved_ok ? "Saved" : "Save failed");
     ui_draw_footer(g_active ? "短按选 长按改 双击返回" : "短按切换 长按进入");
 }
 
@@ -624,6 +626,51 @@ static void print_status(void) {
     if (g_alarm_enabled) printf("Alarm: %02d:%02d\n", g_alarm_hour, g_alarm_min);
 }
 
+// The page/mode must survive a battery Pstate deep sleeping wake, otherwise a
+// button press that switches the page is undone by the next timer wake.
+#define UI_STATE_MAGIC 0x55490000u
+
+static void user_activity(void) {
+    g_awake_hold_until_us = time_us_64() + 5000000ull;
+}
+
+static void ui_state_save(void) {
+    powman_hw->scratch[6] = UI_STATE_MAGIC | (uint32_t)g_mode;
+}
+
+static void ui_state_clear(void) {
+    powman_hw->scratch[6] = 0;
+}
+
+static void ui_state_restore(void) {
+    uint32_t v = powman_hw->scratch[6];
+    if ((v & 0xFFFFFF00u) != UI_STATE_MAGIC) return;
+    int m = (int)(v & 0xFFu);
+    if (m >= 0 && m < MODE_COUNT) g_mode = m;
+    g_active = false;
+    info_calendar_reset();
+    media_reset_all();
+}
+
+// On battery the chip reboots out of Pstate deep sleep, so the PWR press that
+// woke it is normally finished before button_poll() gets a chance to run.
+// Treat a PWR-key wake as a short press and advance the page before the first
+// render so only one refresh is needed.
+static void advance_page_on_wake(void) {
+    if (g_mode == MODE_BOOKS) media_exit(g_mode);
+    int pos = 0;
+    for (int i = 0; i < MODE_COUNT; i++) {
+        if (k_mode_cycle[i] == g_mode) { pos = i; break; }
+    }
+    g_mode = k_mode_cycle[(pos + 1) % MODE_COUNT];
+    g_active = (g_mode == MODE_SETTINGS);
+    info_calendar_reset();
+    media_reset_all();
+    g_force_full_refresh = true;
+    ui_state_save();
+    user_activity();
+}
+
 static void stop_alarm_if_ringing(void) {
     if (!g_alarm_ringing) return;
     g_alarm_ringing = false;
@@ -632,6 +679,7 @@ static void stop_alarm_if_ringing(void) {
 }
 
 static void do_next(void) {
+    user_activity();
     if (g_alarm_ringing) { stop_alarm_if_ringing(); return; }
     if (!g_active) {
         int old = g_mode;
@@ -645,6 +693,7 @@ static void do_next(void) {
         info_calendar_reset();
         media_reset_all();
         g_force_full_refresh = true;
+        ui_state_save();
         render_current();
         return;
     }
@@ -665,6 +714,7 @@ static void do_next(void) {
 }
 
 static void do_open(void) {
+    user_activity();
     if (g_alarm_ringing) { stop_alarm_if_ringing(); return; }
     if (g_mode == MODE_CLOCK) { render_current(); return; }
     if (g_mode == MODE_DEVICE) { render_current(); return; }
@@ -679,7 +729,7 @@ static void do_open(void) {
         else {
             switch (g_settings_cursor) {
                 case 0: g_clock12 = !g_clock12; break;
-                case 1: g_refresh_idx = (g_refresh_idx + 1) % 3; break;
+                case 1: g_refresh_idx = (g_refresh_idx + 1) % REFRESH_OPTION_COUNT; break;
                 case 2: g_temp_f = !g_temp_f; break;
                 case 3: g_week_mon = !g_week_mon; break;
                 case 4: g_partial_enabled = !g_partial_enabled; break;
@@ -698,6 +748,7 @@ static void do_open(void) {
 }
 
 static void do_back(void) {
+    user_activity();
     if (g_alarm_ringing) { stop_alarm_if_ringing(); return; }
     if (g_mode == MODE_SETTINGS) {
         if (g_active) { g_active = false; render_current(); }
@@ -707,12 +758,12 @@ static void do_back(void) {
         if (g_active) { g_active = false; info_calendar_reset(); render_current(); return; }
     }
     if (g_mode == MODE_BOOKS) {
-        if (!g_active) { g_mode = MODE_CLOCK; media_reset_all(); g_force_full_refresh = true; render_current(); return; }
+        if (!g_active) { g_mode = MODE_CLOCK; media_reset_all(); g_force_full_refresh = true; ui_state_save(); render_current(); return; }
         if (media_action(g_mode, 3)) render_current();
         else { g_active = false; media_exit(g_mode); render_current(); }
         return;
     }
-    if (g_mode != MODE_CLOCK) { g_mode = MODE_CLOCK; media_reset_all(); g_force_full_refresh = true; render_current(); }
+    if (g_mode != MODE_CLOCK) { g_mode = MODE_CLOCK; media_reset_all(); g_force_full_refresh = true; ui_state_save(); render_current(); }
 }
 
 static void set_mode(int m) {
@@ -723,6 +774,7 @@ static void set_mode(int m) {
     info_calendar_reset();
     media_reset_all();
     g_force_full_refresh = true;
+    ui_state_save();
     reset_timer();
     render_current();
 }
@@ -758,29 +810,60 @@ static void alarm_load(void) {
     }
 }
 
-static void settings_save(void) {
-    if (media_card_result() != FR_OK) { g_settings_saved_ok = false; return; }
-    FIL f;
-    if (f_open(&f, "0:/settings.txt", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
-        g_settings_saved_ok = false;
-        return;
-    }
-    char buf[128];
-    int n = snprintf(buf, sizeof(buf),
-                     "clock12=%d\nrefresh_min=%d\ntemp_f=%d\nweek_mon=%d\npartial=%d\nlunar=%d\n",
-                     g_clock12 ? 1 : 0, k_refresh_minutes[g_refresh_idx],
-                     g_temp_f ? 1 : 0, g_week_mon ? 1 : 0,
-                     g_partial_enabled ? 1 : 0, g_lunar_enabled ? 1 : 0);
-    UINT bw = 0;
-    bool ok = n > 0 && f_write(&f, buf, (UINT)n, &bw) == FR_OK && bw == (UINT)n;
-    f_close(&f);
-    g_settings_saved_ok = ok;
+// Settings must survive a Pstate deep-sleep wake even when no microSD card is
+// inserted, because the chip reboots from RAM-less sleep on every battery
+// refresh. Mirror them in the always-on POWMAN scratch registers.
+#define SETTINGS_MAGIC 0x53455431u
+
+static uint32_t settings_pack(void) {
+    return (g_clock12 ? 1u : 0u)
+         | ((uint32_t)g_refresh_idx << 1)
+         | ((g_temp_f ? 1u : 0u) << 4)
+         | ((g_week_mon ? 1u : 0u) << 5)
+         | ((g_partial_enabled ? 1u : 0u) << 6)
+         | ((g_lunar_enabled ? 1u : 0u) << 7);
 }
 
-static void settings_load(void) {
-    if (media_card_result() != FR_OK) { g_settings_saved_ok = false; return; }
+static void settings_store_scratch(void) {
+    powman_hw->scratch[4] = SETTINGS_MAGIC;
+    powman_hw->scratch[5] = settings_pack();
+}
+
+static void settings_restore_scratch(void) {
+    if (powman_hw->scratch[4] != SETTINGS_MAGIC) return;
+    uint32_t v = powman_hw->scratch[5];
+    g_clock12 = (v & 1u) != 0;
+    int idx = (int)((v >> 1) & 7u);
+    if (idx < REFRESH_OPTION_COUNT) g_refresh_idx = idx;
+    g_temp_f = ((v >> 4) & 1u) != 0;
+    g_week_mon = ((v >> 5) & 1u) != 0;
+    g_partial_enabled = ((v >> 6) & 1u) != 0;
+    g_lunar_enabled = ((v >> 7) & 1u) != 0;
+}
+
+static void settings_save(void) {
+    if (media_card_result() == FR_OK) {
+        FIL f;
+        if (f_open(&f, "0:/settings.txt", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
+            char buf[128];
+            int n = snprintf(buf, sizeof(buf),
+                             "clock12=%d\nrefresh_min=%d\ntemp_f=%d\nweek_mon=%d\npartial=%d\nlunar=%d\n",
+                             g_clock12 ? 1 : 0, k_refresh_minutes[g_refresh_idx],
+                             g_temp_f ? 1 : 0, g_week_mon ? 1 : 0,
+                             g_partial_enabled ? 1 : 0, g_lunar_enabled ? 1 : 0);
+            UINT bw = 0;
+            if (n > 0) f_write(&f, buf, (UINT)n, &bw);
+            f_close(&f);
+        }
+    }
+    settings_store_scratch();
+    g_settings_saved_ok = true; // the POWMAN scratch copy always persists
+}
+
+static bool settings_load(void) {
+    if (media_card_result() != FR_OK) { g_settings_saved_ok = false; return false; }
     FIL f;
-    if (f_open(&f, "0:/settings.txt", FA_READ) != FR_OK) return;
+    if (f_open(&f, "0:/settings.txt", FA_READ) != FR_OK) return false;
     char buf[128] = {0};
     UINT br = 0;
     f_read(&f, buf, sizeof(buf) - 1, &br);
@@ -795,7 +878,7 @@ static void settings_load(void) {
         if (sscanf(line, "clock12=%d", &v) == 1) {
             g_clock12 = v != 0;
         } else if (sscanf(line, "refresh_min=%d", &v) == 1) {
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < REFRESH_OPTION_COUNT; i++) {
                 if (k_refresh_minutes[i] == v) { g_refresh_idx = i; break; }
             }
         } else if (sscanf(line, "temp_f=%d", &v) == 1) {
@@ -810,6 +893,7 @@ static void settings_load(void) {
         if (!nl) break;
         line = nl + 1;
     }
+    return true;
 }
 
 static void handle_line(char *line) {
@@ -937,6 +1021,10 @@ static void handle_line(char *line) {
         if (secs > 3600) secs = 3600;
         printf("Sleeping %d s...\n", secs);
         fflush(stdout);
+        // Deep sleep powers the core down, so park the panel safely first.
+        bsp_epd_shutdown();
+        g_force_full_refresh = true;
+        g_partial_refresh_count = 0;
         uint64_t target = time_us_64() + (uint64_t)secs * 1000000ull;
         uint32_t rescue = (secs <= 5) ? (uint32_t)(secs * 1000 + 2000) : 0;
         if (!enter_dormant_until_us(target, rescue)) printf("Deep sleep unavailable\n");
@@ -1017,14 +1105,24 @@ int main(void) {
     stdio_init_all();
     g_watchdog_recovered = watchdog_enable_caused_reboot();
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
-    g_woke_from_dormant = (powman_hw->chip_reset & POWMAN_CHIP_RESET_HAD_SWCORE_PD_BITS) != 0;
+    bool swcore_pd = (powman_hw->chip_reset & POWMAN_CHIP_RESET_HAD_SWCORE_PD_BITS) != 0;
+    uint32_t last_pwrup = powman_hw->last_swcore_pwrup;
+    // LAST_SWCORE_PWRUP is a source bitmask: bit0 = pwrup0 (PWR key) is 0x01,
+    // bit6 = alarm_pwrup is 0x40 (some SDK docs describe it as 1/6).
+    bool alarm_wake = (last_pwrup == 6u || last_pwrup == 0x40u);
+    bool woke_by_pwr_key = swcore_pd && (last_pwrup == 0x01u);
+    g_woke_from_dormant = swcore_pd && (woke_by_pwr_key || alarm_wake);
+    if (g_woke_from_dormant) ui_state_restore();
+    else ui_state_clear();
     powman_disable_all_wakeups();
     powman_clear_alarm();
     pwr_button_init(); watchdog_update();
     rtc_bus_init(); watchdog_update();
     battery_init(); watchdog_update();
     logbook_init(); watchdog_update();
-    settings_load(); watchdog_update();
+    if (!settings_load()) { settings_restore_scratch(); g_settings_saved_ok = true; }
+    else settings_store_scratch();
+    watchdog_update();
     // Audio/codec PIO clocks are only needed for beeps (audio_beep initializes lazily).
     alarm_load(); watchdog_update();
     sync_aon_time(); watchdog_update();
@@ -1034,6 +1132,7 @@ int main(void) {
     bool last_usb = board_usb_powered();
     if (!last_usb) low_battery_check();
     last_usb = board_usb_powered();
+    if (woke_by_pwr_key) advance_page_on_wake();
     render_current();
     s_next_batt_check_us = time_us_64() + 5000000ull;
     while (true) {
@@ -1067,7 +1166,7 @@ int main(void) {
             if (shtc3_read(&temp10, &hum10)) logbook_maybe_log(temp10, hum10);
             render_current();
         }
-        if (!board_usb_powered() && !button_active) {
+        if (!board_usb_powered() && !button_active && time_us_64() >= g_awake_hold_until_us) {
             uint64_t wake = g_next_refresh_us;
             uint64_t alarm_wake = next_alarm_us();
             if (alarm_wake < wake) wake = alarm_wake;

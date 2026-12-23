@@ -15,13 +15,23 @@ void battery_init(void) {
 }
 
 float battery_voltage(void) {
-    uint32_t sum = 0;
-    for (int i = 0; i < 8; i++) {
-        uint16_t raw = adc_read();
-        sum += raw;
+    // 9 samples, discard min/max and average the middle 7 (trimmed mean, as in
+    // the factory Waveshare driver) so ADC spikes do not trip the low-battery
+    // protection early.
+    uint16_t s[9];
+    for (int i = 0; i < 9; i++) {
+        s[i] = adc_read();
         sleep_us(100);
     }
-    float raw = (float)sum / 8.0f;
+    for (int i = 1; i < 9; i++) {
+        uint16_t v = s[i];
+        int j = i - 1;
+        while (j >= 0 && s[j] > v) { s[j + 1] = s[j]; j--; }
+        s[j + 1] = v;
+    }
+    uint32_t sum = 0;
+    for (int i = 1; i < 8; i++) sum += s[i];
+    float raw = (float)sum / 7.0f;
     float v_adc = raw * (3.390f / 4095.0f);
     return v_adc * 2.0f; // 200K / 200K divider
 }
