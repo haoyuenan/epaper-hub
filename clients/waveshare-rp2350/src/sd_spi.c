@@ -73,12 +73,14 @@ bool sd_spi_init(void) {
     cs(true);
     for (int i = 0; i < 16; i++) xfer(0xFF);
 
+    // Keep the no-card path fast: boot runs this probe on every deep-sleep
+    // wake when no card is inserted. A present card answers CMD0 in a few ms.
     uint8_t r = 0xFF;
-    for (int retry = 0; retry < 10; retry++) {
+    for (int retry = 0; retry < 5; retry++) {
         r = cmd(0, 0);
         end_cmd();
         if (r == 0x01) break;
-        sleep_ms(10);
+        sleep_ms(5);
     }
     if (r != 0x01) return false;
 
@@ -95,7 +97,7 @@ bool sd_spi_init(void) {
     }
 
     bool ok = false;
-    for (int i = 0; i < 1000; i++) {
+    for (int i = 0; i < 250; i++) {
         watchdog_update();
         r = cmd(55, 0); end_cmd();
         if (r != 0x01 && r != 0x00) continue;

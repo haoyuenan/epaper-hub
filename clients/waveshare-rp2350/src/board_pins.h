@@ -34,3 +34,4 @@
 #define PIN_PWR_KEY 24
 #define PIN_LED 25
 #define PIN_BAT_CONTROL 28
+#define PIN_AUDIO_PA 0

@@ -36,13 +36,29 @@ float battery_voltage(void) {
     return v_adc * 2.0f; // 200K / 200K divider
 }
 
+// Piecewise linear single-cell Li-ion approximation. A straight 3.2-4.18 V
+// line under-reports the long 3.7-3.9 V plateau; these points follow the usual
+// open-circuit curve closely enough for a small e-paper clock.
+int battery_percent_for_voltage(float v) {
+    static const struct { float v; int pct; } k_curve[] = {
+        {3.30f, 0}, {3.45f, 5}, {3.55f, 12}, {3.65f, 25}, {3.75f, 40},
+        {3.85f, 55}, {3.95f, 70}, {4.05f, 82}, {4.13f, 92}, {4.20f, 100},
+    };
+    const int n = (int)(sizeof(k_curve) / sizeof(k_curve[0]));
+    if (v <= k_curve[0].v) return 0;
+    if (v >= k_curve[n - 1].v) return 100;
+    for (int i = 1; i < n; i++) {
+        if (v <= k_curve[i].v) {
+            float span = k_curve[i].v - k_curve[i - 1].v;
+            float t = (v - k_curve[i - 1].v) / span;
+            return (int)(k_curve[i - 1].pct + t * (float)(k_curve[i].pct - k_curve[i - 1].pct) + 0.5f);
+        }
+    }
+    return 100;
+}
+
 int battery_percent(void) {
-    float v = battery_voltage();
-    const float v_empty = 3.20f;
-    const float v_full = 4.18f;
-    if (v <= v_empty) return 0;
-    if (v >= v_full) return 100;
-    return (int)((v - v_empty) / (v_full - v_empty) * 100.0f + 0.5f);
+    return battery_percent_for_voltage(battery_voltage());
 }
 
 // Set when the low-battery latch recovery proved that external power is

@@ -40,6 +40,8 @@
 #define SETTINGS_COUNT 6
 #define WATCHDOG_TIMEOUT_MS 5000
 #define LOW_BATTERY_VOLTAGE 3.30f
+#define LOW_BATTERY_PERCENT 10
+#define LOW_BATTERY_REFRESH_PERCENT 10
 // A timer wake can land slightly early or late (LPOSC drift, panel refresh
 // time), so an alarm fires anywhere inside this window after its target time.
 #define ALARM_GRACE_SECONDS 300
@@ -248,6 +250,7 @@ static void idle_wait_until_us(uint64_t target_us) {
     // On battery we are about to idle until the next refresh/alarm. Put the
     // panel controller into deep sleep and cut its 3.3V rail to save power;
     // the next render will power it back up and do a full refresh.
+    audio_shutdown();
     bsp_epd_shutdown();
     g_force_full_refresh = true;
     g_partial_refresh_count = 0;
@@ -363,11 +366,10 @@ static void render_clock(void) {
         ui_draw_text_centered(116, 2, "SHTC3 error");
     }
     char bat[40];
-    int pct = battery_percent();
-    bool usb = board_usb_powered();
-    if (usb) snprintf(bat, sizeof(bat), "USB %d%% %.2fV", pct, battery_voltage());
-    else if (pct <= 10) snprintf(bat, sizeof(bat), "LOW %d%% %.2fV", pct, battery_voltage());
-    else snprintf(bat, sizeof(bat), "BAT %d%% %.2fV", pct, battery_voltage());
+    float bv = battery_voltage();
+    int pct = battery_percent_for_voltage(bv);
+    const char *tag = board_usb_powered() ? "USB" : (battery_charger_detected() ? "CHG" : (pct <= LOW_BATTERY_PERCENT ? "LOW" : "BAT"));
+    snprintf(bat, sizeof(bat), "%s %d%% %.2fV", tag, pct, bv);
     ui_draw_text_centered(142, 2, bat);
     ui_draw_footer("短按切换 长按刷新");
 }
@@ -443,8 +445,9 @@ static void render_device(void) {
         snprintf(line, sizeof(line), "RTC not set");
     }
     ui_draw_text_centered(94, 1, line);
-    snprintf(line, sizeof(line), "BAT %d%% %.2fV %s", battery_percent(), battery_voltage(),
-             board_usb_powered() ? "USB" : "BAT");
+    float bv = battery_voltage();
+    snprintf(line, sizeof(line), "BAT %d%% %.2fV %s", battery_percent_for_voltage(bv), bv,
+             board_usb_powered() ? "USB" : (battery_charger_detected() ? "CHG" : "BAT"));
     ui_draw_text_centered(108, 1, line);
     int temp10 = 0, hum10 = 0;
     if (shtc3_read(&temp10, &hum10)) {
@@ -519,7 +522,8 @@ static void render_current(void) {
         bsp_epd_shutdown();
     }
     uint64_t interval_us = (uint64_t)k_refresh_minutes[g_refresh_idx] * 60ull * 1000000ull;
-    if (!board_usb_powered() && battery_percent() <= 5) {
+    if (!board_usb_powered() && !battery_charger_detected() &&
+        battery_percent() <= LOW_BATTERY_REFRESH_PERCENT) {
         interval_us = 15ull * 60ull * 1000000ull;
     }
     if (ok) {
@@ -540,19 +544,29 @@ static void render_low_battery_screen(void) {
     ui_draw_header("ePaper Hub");
     ui_draw_text_centered(52, 3, "LOW BAT");
     char buf[40];
-    snprintf(buf, sizeof(buf), "%d%% %.2fV", battery_percent(), battery_voltage());
+    float bv = battery_voltage();
+    snprintf(buf, sizeof(buf), "%d%% %.2fV", battery_percent_for_voltage(bv), bv);
     ui_draw_text_centered(96, 2, buf);
     ui_draw_text_centered(124, 2, "Charge battery");
     ui_draw_footer("低电关机");
 }
 
+static float battery_voltage_median3(void) {
+    float s[3];
+    for (int i = 0; i < 3; i++) {
+        s[i] = battery_voltage();
+        if (i < 2) { sleep_ms(40); watchdog_update(); }
+    }
+    if (s[0] > s[1]) { float t = s[0]; s[0] = s[1]; s[1] = t; }
+    if (s[1] > s[2]) { float t = s[1]; s[1] = s[2]; s[2] = t; }
+    if (s[0] > s[1]) { float t = s[0]; s[0] = s[1]; s[1] = t; }
+    return s[1];
+}
+
 static bool battery_low_now(void) {
     if (board_usb_powered() || battery_charger_detected()) return false;
-    float v1 = battery_voltage();
-    sleep_ms(30);
-    watchdog_update();
-    float v2 = battery_voltage();
-    return ((v1 + v2) * 0.5f) <= LOW_BATTERY_VOLTAGE;
+    // Median of three samples rejects a single load-induced voltage sag.
+    return battery_voltage_median3() <= LOW_BATTERY_VOLTAGE;
 }
 
 // At <= LOW_BATTERY_VOLTAGE on battery: show a warning, shut the panel down,
@@ -627,8 +641,11 @@ static void print_status(void) {
     } else {
         printf("SHTC3: unavailable\n");
     }
-    printf("Battery: %d%% (%.2f V, %s)\n", battery_percent(), battery_voltage(),
-           board_usb_powered() ? "USB" : (battery_charger_detected() ? "charger (no USB data)" : "battery"));
+    {
+        float bv = battery_voltage();
+        printf("Battery: %d%% (%.2f V, %s)\n", battery_percent_for_voltage(bv), bv,
+               board_usb_powered() ? "USB" : (battery_charger_detected() ? "charger (no USB data)" : "battery"));
+    }
     uint64_t freeb = 0, totalb = 0;
     if (media_sd_space(&freeb, &totalb)) {
         printf("SD: %llu MB free / %llu MB total\n",
@@ -709,6 +726,7 @@ static void stop_alarm_if_ringing(void) {
     if (!g_alarm_ringing) return;
     g_alarm_ringing = false;
     gpio_put(PIN_LED, 1);
+    audio_shutdown();
     printf("Alarm stopped\n");
     render_current();
 }
@@ -1164,11 +1182,13 @@ static void handle_line(char *line) {
         aon_switch_tick_source(false);
     } else if (strcmp(line, "beep") == 0) {
         audio_beep(1500, 250);
+        audio_shutdown();
         printf("OK\n");
     } else if (strcmp(line, "twinkle") == 0) {
         printf("Playing Twinkle Twinkle Little Star...\n");
         fflush(stdout);
         audio_play_twinkle();
+        audio_shutdown();
         printf("OK\n");
     } else if (strcmp(line, "next") == 0) {
         do_next();

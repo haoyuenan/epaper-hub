@@ -9,7 +9,10 @@
 #include "pico/time.h"
 #include "hardware/watchdog.h"
 
+static bool s_audio_inited = false;
 static bool s_audio_ready = false;
+static uint s_mclk_offset = 0;
+static uint s_dout_offset = 0;
 
 static void set_mclk_freq(uint32_t mclk_freq) {
     double system_clock_frequency = (double)clock_get_hz(clk_sys);
@@ -19,31 +22,50 @@ static void set_mclk_freq(uint32_t mclk_freq) {
 
 static void mclk_pio_init_local(void) {
     pio_sm_claim(pico_audio.pio_1, pico_audio.sm_mclk);
-    uint offset = pio_add_program(pico_audio.pio_1, &mclk_pio_program);
-    mclk_pio_program_init(pico_audio.pio_1, pico_audio.sm_mclk, offset, pico_audio.audio_mclk);
+    s_mclk_offset = pio_add_program(pico_audio.pio_1, &mclk_pio_program);
+    mclk_pio_program_init(pico_audio.pio_1, pico_audio.sm_mclk, s_mclk_offset, pico_audio.audio_mclk);
     set_mclk_freq(pico_audio.mclk_freq);
-    pio_sm_set_enabled(pico_audio.pio_1, pico_audio.sm_mclk, true);
 }
 
 static void dout_pio_init_local(void) {
     pio_sm_claim(pico_audio.pio_2, pico_audio.sm_dout);
-    uint offset = pio_add_program(pico_audio.pio_2, &audio_pio_program);
-    audio_pio_program_init(pico_audio.pio_2, pico_audio.sm_dout, offset, pico_audio.audio_dout, pico_audio.audio_lrclk);
+    s_dout_offset = pio_add_program(pico_audio.pio_2, &audio_pio_program);
+    audio_pio_program_init(pico_audio.pio_2, pico_audio.sm_dout, s_dout_offset, pico_audio.audio_dout, pico_audio.audio_lrclk);
     pio_sm_set_clkdiv(pico_audio.pio_2, pico_audio.sm_dout, 1.0f);
-    pio_sm_set_enabled(pico_audio.pio_2, pico_audio.sm_dout, true);
 }
 
-void audio_init(void) {
-    if (s_audio_ready) return;
-    gpio_init(0); // NS_MODE / PA control
-    gpio_set_dir(0, GPIO_OUT);
-    gpio_put(0, 1);
+// One-time setup of the PIO programs and codec registers. The state machines
+// stay disabled until audio_init() enables them.
+static void audio_hw_init_once(void) {
+    gpio_init(PIN_AUDIO_PA);
+    gpio_set_dir(PIN_AUDIO_PA, GPIO_OUT);
+    gpio_put(PIN_AUDIO_PA, 0);
     mclk_pio_init_local();
     dout_pio_init_local();
     es8311_init(pico_audio);
     es8311_sample_frequency_config(pico_audio.mclk_freq, pico_audio.sample_freq);
     es8311_voice_volume_set(pico_audio.volume);
+    s_audio_inited = true;
+}
+
+void audio_init(void) {
+    if (!s_audio_inited) audio_hw_init_once();
+    if (s_audio_ready) return;
+    gpio_put(PIN_AUDIO_PA, 1);
+    pio_sm_clear_fifos(pico_audio.pio_2, pico_audio.sm_dout);
+    pio_sm_exec(pico_audio.pio_1, pico_audio.sm_mclk, pio_encode_jmp(s_mclk_offset));
+    pio_sm_exec(pico_audio.pio_2, pico_audio.sm_dout, pio_encode_jmp(s_dout_offset));
+    pio_sm_set_enabled(pico_audio.pio_1, pico_audio.sm_mclk, true);
+    pio_sm_set_enabled(pico_audio.pio_2, pico_audio.sm_dout, true);
     s_audio_ready = true;
+}
+
+void audio_shutdown(void) {
+    if (!s_audio_ready) return;
+    pio_sm_set_enabled(pico_audio.pio_1, pico_audio.sm_mclk, false);
+    pio_sm_set_enabled(pico_audio.pio_2, pico_audio.sm_dout, false);
+    gpio_put(PIN_AUDIO_PA, 0);
+    s_audio_ready = false;
 }
 
 bool audio_ready(void) { return s_audio_ready; }

@@ -65,7 +65,9 @@ bool shtc3_read(int *temp_tenths, int *hum_tenths) {
     uint16_t raw_h = ((uint16_t)buf[3] << 8) | buf[4];
 
     // RP2350-ePaper-1.54 board thermal/self-heating compensation.
-    bool usb = board_usb_powered();
+    // Charging warms the board the same way USB-powered operation does, even
+    // when a charger-only supply never enumerates over USB.
+    bool usb = board_usb_powered() || battery_charger_detected();
     int temp_pre = (int)(((uint32_t)raw_t * 1750u + 0x8000u) >> 16); // tenths + 450
     int heat_comp = usb ? TEMP_HEAT_USB_TENTHS : TEMP_HEAT_BATTERY_TENTHS;
     int temp = temp_pre - 450 - heat_comp;
