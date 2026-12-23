@@ -123,6 +123,12 @@ void ui_draw_text(int x, int y, int font, const char *text) {
 
 void ui_draw_text_centered(int y, int font, const char *text) {
     int w = ui_text_width(font, text);
+    // Never draw past the 10px margins: fall back to the truncating variant so
+    // long dynamic text is clipped with ".." instead of running off-screen.
+    if (w > EPD_WIDTH - 20) {
+        ui_draw_text_centered_fit(y, font, text);
+        return;
+    }
     int remain = EPD_WIDTH - w;
     int x = (remain <= 19) ? 10 : (remain >> 1);
     ui_draw_text(x, y, font, text);

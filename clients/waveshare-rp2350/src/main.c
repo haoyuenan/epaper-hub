@@ -40,6 +40,17 @@
 #define SETTINGS_COUNT 6
 #define WATCHDOG_TIMEOUT_MS 5000
 #define LOW_BATTERY_VOLTAGE 3.30f
+// A timer wake can land slightly early or late (LPOSC drift, panel refresh
+// time), so an alarm fires anywhere inside this window after its target time.
+#define ALARM_GRACE_SECONDS 300
+#define ALARM_RING_TIMEOUT_MS 60000
+
+// POWMAN always-on scratch registers (kept in 0..3; the upper registers are
+// reserved for boot ROM / bootcode use).
+#define SCRATCH_SETTINGS_MAGIC 0
+#define SCRATCH_SETTINGS_PACK 1
+#define SCRATCH_UI_STATE 2
+#define SCRATCH_ALARM_KEY 3
 
 static int g_mode = MODE_CLOCK;
 static bool g_active = false;
@@ -62,6 +73,7 @@ static const char *g_display_status = "ready";
 static uint64_t g_next_refresh_us = 0;
 static bool g_force_full_refresh = true;
 static int g_partial_refresh_count = 0;
+static int g_refresh_fail_count = 0;
 static bool g_settings_saved_ok = true;
 static bool g_watchdog_recovered = false;
 static bool g_woke_from_dormant = false;
@@ -72,9 +84,10 @@ static void settings_save(void);
 
 static bool g_alarm_enabled = false;
 static int g_alarm_hour = 7, g_alarm_min = 0;
-static long long g_alarm_last_key = 0;
+static uint32_t g_alarm_last_key = 0;
 static bool g_alarm_ringing = false;
 static uint64_t g_next_beep_us = 0;
+static uint64_t g_alarm_ring_start_us = 0;
 
 static volatile bool s_wake_event = false;
 static bool s_aon_started = false;
@@ -368,7 +381,7 @@ static void render_settings(void) {
         char val[24], line[64];
         switch (i) {
             case 0: snprintf(val, sizeof(val), "%s", g_clock12 ? "12h" : "24h"); break;
-            case 1: snprintf(val, sizeof(val), "%u min", (unsigned)k_refresh_minutes[g_refresh_idx]); break;
+            case 1: snprintf(val, sizeof(val), "%um", (unsigned)k_refresh_minutes[g_refresh_idx]); break;
             case 2: snprintf(val, sizeof(val), "%s", g_temp_f ? "F" : "C"); break;
             case 3: snprintf(val, sizeof(val), "%s", g_week_mon ? "Mon" : "Sun"); break;
             case 4: snprintf(val, sizeof(val), "%s", g_partial_enabled ? "On" : "Off"); break;
@@ -505,9 +518,20 @@ static void render_current(void) {
         // Power-cycle the panel so the next attempt starts from a clean init.
         bsp_epd_shutdown();
     }
-    g_next_refresh_us = time_us_64() + (uint64_t)k_refresh_minutes[g_refresh_idx] * 60ull * 1000000ull;
+    uint64_t interval_us = (uint64_t)k_refresh_minutes[g_refresh_idx] * 60ull * 1000000ull;
     if (!board_usb_powered() && battery_percent() <= 5) {
-        g_next_refresh_us = time_us_64() + 15ull * 60ull * 1000000ull;
+        interval_us = 15ull * 60ull * 1000000ull;
+    }
+    if (ok) {
+        g_refresh_fail_count = 0;
+        g_next_refresh_us = time_us_64() + interval_us;
+    } else {
+        // Do not leave a blank/stale panel asleep for a full refresh period:
+        // retry with exponential backoff (30s, 60s, ... up to the interval).
+        if (g_refresh_fail_count < 5) g_refresh_fail_count++;
+        uint64_t retry_us = 30ull * 1000000ull << (g_refresh_fail_count - 1);
+        if (retry_us > interval_us) retry_us = interval_us;
+        g_next_refresh_us = time_us_64() + retry_us;
     }
 }
 
@@ -518,12 +542,12 @@ static void render_low_battery_screen(void) {
     char buf[40];
     snprintf(buf, sizeof(buf), "%d%% %.2fV", battery_percent(), battery_voltage());
     ui_draw_text_centered(96, 2, buf);
-    ui_draw_text_centered(124, 2, "Charge to continue");
+    ui_draw_text_centered(124, 2, "Charge battery");
     ui_draw_footer("低电关机");
 }
 
 static bool battery_low_now(void) {
-    if (board_usb_powered()) return false;
+    if (board_usb_powered() || battery_charger_detected()) return false;
     float v1 = battery_voltage();
     sleep_ms(30);
     watchdog_update();
@@ -531,9 +555,11 @@ static bool battery_low_now(void) {
     return ((v1 + v2) * 0.5f) <= LOW_BATTERY_VOLTAGE;
 }
 
-// At <= 3.40V on battery: show a warning, shut the panel down, then release
-// the battery hold latch (GPIO28) to avoid over-discharge. If USB power is
-// detected during the sequence the latch is restored and the UI resumes.
+// At <= LOW_BATTERY_VOLTAGE on battery: show a warning, shut the panel down,
+// then release the battery hold latch (GPIO28) to avoid over-discharge.
+// Releasing the latch cuts the MCU power on battery; if external power keeps
+// the board alive, watch for USB enumeration or a recovering battery voltage
+// (charger without data lines) and restore the latch.
 static void low_battery_check(void) {
     if (!battery_low_now()) return;
     render_low_battery_screen();
@@ -548,12 +574,11 @@ static void low_battery_check(void) {
         return;
     }
     bsp_epd_shutdown();
-    gpio_put(PIN_BAT_CONTROL, 0);
-    uint64_t deadline = time_us_64() + 3000000ull;
+    // Short grace window before cutting battery power, in case USB was just
+    // plugged in and enumeration has not completed yet.
+    uint64_t deadline = time_us_64() + 2000000ull;
     while (time_us_64() < deadline) {
         if (board_usb_powered()) {
-            gpio_put(PIN_BAT_CONTROL, 1);
-            watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
             g_force_full_refresh = true;
             render_current();
             return;
@@ -564,15 +589,23 @@ static void low_battery_check(void) {
     printf("Low battery shutdown\n");
     watchdog_disable();
     gpio_put(PIN_BAT_CONTROL, 0);
+    // If the latch actually removed power we never get here. Otherwise the
+    // board is running from USB (possibly a charger-only supply that never
+    // enumerates): restore the latch once the battery recovers.
     for (;;) {
-        if (board_usb_powered()) {
+        bool usb = board_usb_powered();
+        bool voltage_ok = battery_voltage() > LOW_BATTERY_VOLTAGE + 0.08f;
+        bool pwr_pressed = !gpio_get(PIN_PWR_KEY);
+        if (usb || voltage_ok || pwr_pressed) {
+            if (voltage_ok && !usb) battery_mark_charger_detected();
             gpio_put(PIN_BAT_CONTROL, 1);
             watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
             g_force_full_refresh = true;
+            g_partial_refresh_count = 0;
             render_current();
             return;
         }
-        __wfi();
+        sleep_ms(200);
     }
 }
 
@@ -594,7 +627,8 @@ static void print_status(void) {
     } else {
         printf("SHTC3: unavailable\n");
     }
-    printf("Battery: %d%% (%.2f V, %s)\n", battery_percent(), battery_voltage(), board_usb_powered() ? "USB" : "battery");
+    printf("Battery: %d%% (%.2f V, %s)\n", battery_percent(), battery_voltage(),
+           board_usb_powered() ? "USB" : (battery_charger_detected() ? "charger (no USB data)" : "battery"));
     uint64_t freeb = 0, totalb = 0;
     if (media_sd_space(&freeb, &totalb)) {
         printf("SD: %llu MB free / %llu MB total\n",
@@ -623,7 +657,7 @@ static void print_status(void) {
     }
     if (g_watchdog_recovered) printf("Recovery: watchdog reset detected\n");
     if (g_woke_from_dormant) printf("Recovery: woke from deep sleep\n");
-    if (g_alarm_enabled) printf("Alarm: %02d:%02d\n", g_alarm_hour, g_alarm_min);
+    if (g_alarm_enabled) printf("Alarm: %02d:%02d%s\n", g_alarm_hour, g_alarm_min, g_alarm_ringing ? " (ringing)" : "");
 }
 
 // The page/mode must survive a battery Pstate deep sleeping wake, otherwise a
@@ -635,15 +669,15 @@ static void user_activity(void) {
 }
 
 static void ui_state_save(void) {
-    powman_hw->scratch[6] = UI_STATE_MAGIC | (uint32_t)g_mode;
+    powman_hw->scratch[SCRATCH_UI_STATE] = UI_STATE_MAGIC | (uint32_t)g_mode;
 }
 
 static void ui_state_clear(void) {
-    powman_hw->scratch[6] = 0;
+    powman_hw->scratch[SCRATCH_UI_STATE] = 0;
 }
 
 static void ui_state_restore(void) {
-    uint32_t v = powman_hw->scratch[6];
+    uint32_t v = powman_hw->scratch[SCRATCH_UI_STATE];
     if ((v & 0xFFFFFF00u) != UI_STATE_MAGIC) return;
     int m = (int)(v & 0xFFu);
     if (m >= 0 && m < MODE_COUNT) g_mode = m;
@@ -675,6 +709,7 @@ static void stop_alarm_if_ringing(void) {
     if (!g_alarm_ringing) return;
     g_alarm_ringing = false;
     gpio_put(PIN_LED, 1);
+    printf("Alarm stopped\n");
     render_current();
 }
 
@@ -810,10 +845,68 @@ static void alarm_load(void) {
     }
 }
 
+// The alarm's "already rang" marker must survive a deep-sleep reboot, or a
+// timer wake inside the grace window would ring the same alarm again.
+// Layout: 5-bit magic in bits 27..31 + 27-bit target key
+// (year-2000, month, day, hour, min). Zero means "has not rung".
+#define ALARM_KEY_MAGIC 0x15u
+
+static uint32_t alarm_make_key(int year, int mon, int day, int hour, int min) {
+    uint32_t y = (uint32_t)(year - 2000) & 0x7Fu;
+    uint32_t key = (y << 20)
+                 | (((uint32_t)mon & 0x0Fu) << 16)
+                 | (((uint32_t)day & 0x1Fu) << 11)
+                 | (((uint32_t)hour & 0x1Fu) << 6)
+                 | ((uint32_t)min & 0x3Fu);
+    return (ALARM_KEY_MAGIC << 27) | key;
+}
+
+static void alarm_key_store(void) {
+    powman_hw->scratch[SCRATCH_ALARM_KEY] = g_alarm_last_key;
+}
+
+static void alarm_key_restore(void) {
+    uint32_t v = powman_hw->scratch[SCRATCH_ALARM_KEY];
+    g_alarm_last_key = ((v >> 27) == ALARM_KEY_MAGIC) ? v : 0;
+}
+
+static void alarm_key_clear(void) {
+    g_alarm_last_key = 0;
+    alarm_key_store();
+}
+
 // Settings must survive a Pstate deep-sleep wake even when no microSD card is
 // inserted, because the chip reboots from RAM-less sleep on every battery
-// refresh. Mirror them in the always-on POWMAN scratch registers.
-#define SETTINGS_MAGIC 0x53455431u
+// refresh. Mirror them in the always-on POWMAN scratch registers 0/1 (the
+// upper scratch registers are reserved for boot ROM / bootcode use).
+#define SETTINGS_MAGIC 0x53455432u
+
+static uint8_t g_settings_gen = 0;
+
+typedef struct {
+    bool clock12;
+    int refresh_idx;
+    bool temp_f;
+    bool week_mon;
+    bool partial;
+    bool lunar;
+    uint8_t gen;
+} settings_values_t;
+
+static settings_values_t settings_defaults(void) {
+    settings_values_t v = {false, 0, false, false, true, true, 0};
+    return v;
+}
+
+static void settings_apply(const settings_values_t *v) {
+    g_clock12 = v->clock12;
+    g_refresh_idx = (v->refresh_idx >= 0 && v->refresh_idx < REFRESH_OPTION_COUNT) ? v->refresh_idx : 0;
+    g_temp_f = v->temp_f;
+    g_week_mon = v->week_mon;
+    g_partial_enabled = v->partial;
+    g_lunar_enabled = v->lunar;
+    g_settings_gen = v->gen;
+}
 
 static uint32_t settings_pack(void) {
     return (g_clock12 ? 1u : 0u)
@@ -821,78 +914,152 @@ static uint32_t settings_pack(void) {
          | ((g_temp_f ? 1u : 0u) << 4)
          | ((g_week_mon ? 1u : 0u) << 5)
          | ((g_partial_enabled ? 1u : 0u) << 6)
-         | ((g_lunar_enabled ? 1u : 0u) << 7);
+         | ((g_lunar_enabled ? 1u : 0u) << 7)
+         | ((uint32_t)g_settings_gen << 8);
 }
 
 static void settings_store_scratch(void) {
-    powman_hw->scratch[4] = SETTINGS_MAGIC;
-    powman_hw->scratch[5] = settings_pack();
+    powman_hw->scratch[SCRATCH_SETTINGS_MAGIC] = SETTINGS_MAGIC;
+    powman_hw->scratch[SCRATCH_SETTINGS_PACK] = settings_pack();
 }
 
-static void settings_restore_scratch(void) {
-    if (powman_hw->scratch[4] != SETTINGS_MAGIC) return;
-    uint32_t v = powman_hw->scratch[5];
-    g_clock12 = (v & 1u) != 0;
+static bool settings_read_scratch(settings_values_t *out) {
+    if (powman_hw->scratch[SCRATCH_SETTINGS_MAGIC] != SETTINGS_MAGIC) return false;
+    uint32_t v = powman_hw->scratch[SCRATCH_SETTINGS_PACK];
+    *out = settings_defaults();
+    out->clock12 = (v & 1u) != 0;
     int idx = (int)((v >> 1) & 7u);
-    if (idx < REFRESH_OPTION_COUNT) g_refresh_idx = idx;
-    g_temp_f = ((v >> 4) & 1u) != 0;
-    g_week_mon = ((v >> 5) & 1u) != 0;
-    g_partial_enabled = ((v >> 6) & 1u) != 0;
-    g_lunar_enabled = ((v >> 7) & 1u) != 0;
+    if (idx < REFRESH_OPTION_COUNT) out->refresh_idx = idx;
+    out->temp_f = ((v >> 4) & 1u) != 0;
+    out->week_mon = ((v >> 5) & 1u) != 0;
+    out->partial = ((v >> 6) & 1u) != 0;
+    out->lunar = ((v >> 7) & 1u) != 0;
+    out->gen = (uint8_t)((v >> 8) & 0xFFu);
+    return true;
+}
+
+// Older firmware kept settings in scratch[4]/[5] without a generation counter.
+// Read that layout once so an upgrade does not reset the user's preferences.
+static bool settings_read_legacy_scratch(settings_values_t *out) {
+    if (powman_hw->scratch[4] != 0x53455431u) return false;
+    uint32_t v = powman_hw->scratch[5];
+    *out = settings_defaults();
+    out->clock12 = (v & 1u) != 0;
+    int idx = (int)((v >> 1) & 7u);
+    if (idx < REFRESH_OPTION_COUNT) out->refresh_idx = idx;
+    out->temp_f = ((v >> 4) & 1u) != 0;
+    out->week_mon = ((v >> 5) & 1u) != 0;
+    out->partial = ((v >> 6) & 1u) != 0;
+    out->lunar = ((v >> 7) & 1u) != 0;
+    out->gen = 0;
+    return true;
+}
+
+static bool settings_gen_newer(uint8_t a, uint8_t b) {
+    return (int8_t)(a - b) > 0;
+}
+
+static bool settings_write_sd(void) {
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf),
+                     "gen=%u\nclock12=%d\nrefresh_min=%d\ntemp_f=%d\nweek_mon=%d\npartial=%d\nlunar=%d\n",
+                     (unsigned)g_settings_gen,
+                     g_clock12 ? 1 : 0, k_refresh_minutes[g_refresh_idx],
+                     g_temp_f ? 1 : 0, g_week_mon ? 1 : 0,
+                     g_partial_enabled ? 1 : 0, g_lunar_enabled ? 1 : 0);
+    if (n <= 0 || n >= (int)sizeof(buf)) return false;
+    FIL f;
+    if (f_open(&f, "0:/settings.tmp", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return false;
+    UINT bw = 0;
+    bool ok = f_write(&f, buf, (UINT)n, &bw) == FR_OK && bw == (UINT)n;
+    if (f_close(&f) != FR_OK) ok = false;
+    if (!ok) { f_unlink("0:/settings.tmp"); return false; }
+    // FatFs f_rename refuses to overwrite, so drop the old file first. A power
+    // loss between the two steps is covered by the scratch generation counter.
+    f_unlink("0:/settings.txt");
+    if (f_rename("0:/settings.tmp", "0:/settings.txt") != FR_OK) {
+        f_unlink("0:/settings.tmp");
+        return false;
+    }
+    return true;
 }
 
 static void settings_save(void) {
-    if (media_card_result() == FR_OK) {
-        FIL f;
-        if (f_open(&f, "0:/settings.txt", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
-            char buf[128];
-            int n = snprintf(buf, sizeof(buf),
-                             "clock12=%d\nrefresh_min=%d\ntemp_f=%d\nweek_mon=%d\npartial=%d\nlunar=%d\n",
-                             g_clock12 ? 1 : 0, k_refresh_minutes[g_refresh_idx],
-                             g_temp_f ? 1 : 0, g_week_mon ? 1 : 0,
-                             g_partial_enabled ? 1 : 0, g_lunar_enabled ? 1 : 0);
-            UINT bw = 0;
-            if (n > 0) f_write(&f, buf, (UINT)n, &bw);
-            f_close(&f);
-        }
-    }
+    g_settings_gen++;
+    bool card = (media_card_result() == FR_OK);
+    bool sd_ok = card && settings_write_sd();
     settings_store_scratch();
-    g_settings_saved_ok = true; // the POWMAN scratch copy always persists
+    // Only report "Saved" when the copy we rely on succeeded; without a card
+    // the POWMAN scratch copy is the persistence layer.
+    g_settings_saved_ok = card ? sd_ok : true;
 }
 
 static bool settings_load(void) {
-    if (media_card_result() != FR_OK) { g_settings_saved_ok = false; return false; }
-    FIL f;
-    if (f_open(&f, "0:/settings.txt", FA_READ) != FR_OK) return false;
-    char buf[128] = {0};
-    UINT br = 0;
-    f_read(&f, buf, sizeof(buf) - 1, &br);
-    f_close(&f);
-    char *line = buf;
-    while (line && *line) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        size_t len = strlen(line);
-        while (len && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) line[--len] = 0;
-        int v = 0;
-        if (sscanf(line, "clock12=%d", &v) == 1) {
-            g_clock12 = v != 0;
-        } else if (sscanf(line, "refresh_min=%d", &v) == 1) {
-            for (int i = 0; i < REFRESH_OPTION_COUNT; i++) {
-                if (k_refresh_minutes[i] == v) { g_refresh_idx = i; break; }
+    settings_values_t from_file = settings_defaults();
+    settings_values_t from_scratch;
+    bool file_ok = false;
+    if (media_card_result() == FR_OK) {
+        FIL f;
+        if (f_open(&f, "0:/settings.txt", FA_READ) == FR_OK) {
+            char buf[192] = {0};
+            UINT br = 0;
+            f_read(&f, buf, sizeof(buf) - 1, &br);
+            f_close(&f);
+            char *line = buf;
+            while (line && *line) {
+                char *nl = strchr(line, '\n');
+                if (nl) *nl = 0;
+                size_t len = strlen(line);
+                while (len && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) line[--len] = 0;
+                int v = 0;
+                if (sscanf(line, "gen=%d", &v) == 1) {
+                    from_file.gen = (uint8_t)(v & 0xFF);
+                } else if (sscanf(line, "clock12=%d", &v) == 1) {
+                    from_file.clock12 = v != 0;
+                } else if (sscanf(line, "refresh_min=%d", &v) == 1) {
+                    for (int i = 0; i < REFRESH_OPTION_COUNT; i++) {
+                        if (k_refresh_minutes[i] == v) { from_file.refresh_idx = i; break; }
+                    }
+                } else if (sscanf(line, "temp_f=%d", &v) == 1) {
+                    from_file.temp_f = v != 0;
+                } else if (sscanf(line, "week_mon=%d", &v) == 1) {
+                    from_file.week_mon = v != 0;
+                } else if (sscanf(line, "partial=%d", &v) == 1) {
+                    from_file.partial = v != 0;
+                } else if (sscanf(line, "lunar=%d", &v) == 1) {
+                    from_file.lunar = v != 0;
+                }
+                if (!nl) break;
+                line = nl + 1;
             }
-        } else if (sscanf(line, "temp_f=%d", &v) == 1) {
-            g_temp_f = v != 0;
-        } else if (sscanf(line, "week_mon=%d", &v) == 1) {
-            g_week_mon = v != 0;
-        } else if (sscanf(line, "partial=%d", &v) == 1) {
-            g_partial_enabled = v != 0;
-        } else if (sscanf(line, "lunar=%d", &v) == 1) {
-            g_lunar_enabled = v != 0;
+            file_ok = true;
         }
-        if (!nl) break;
-        line = nl + 1;
     }
+    bool scratch_ok = settings_read_scratch(&from_scratch);
+    bool legacy_scratch = false;
+    if (!scratch_ok) {
+        legacy_scratch = settings_read_legacy_scratch(&from_scratch);
+        scratch_ok = legacy_scratch;
+    }
+    // Prefer the SD file when generations agree (this keeps manual edits made
+    // through the USB file sync working), but let a newer scratch copy win
+    // when an SD write failed or the card was removed mid-save.
+    bool use_scratch = scratch_ok && (!file_ok || settings_gen_newer(from_scratch.gen, from_file.gen));
+    if (use_scratch) {
+        settings_apply(&from_scratch);
+        settings_store_scratch();
+        if (legacy_scratch) {
+            powman_hw->scratch[4] = 0;
+            powman_hw->scratch[5] = 0;
+        }
+    } else if (file_ok) {
+        settings_apply(&from_file);
+        settings_store_scratch();
+    } else {
+        g_settings_saved_ok = false;
+        return false;
+    }
+    g_settings_saved_ok = true;
     return true;
 }
 
@@ -938,6 +1105,7 @@ static void handle_line(char *line) {
     } else if (strncmp(line, "alarm ", 6) == 0) {
         if (strcmp(line + 6, "off") == 0) {
             g_alarm_enabled = false;
+            alarm_key_clear();
             alarm_save();
             stop_alarm_if_ringing();
             printf("Alarm off\n");
@@ -945,6 +1113,7 @@ static void handle_line(char *line) {
             int hh, mm;
             if (sscanf(line + 6, "%d:%d", &hh, &mm) == 2 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
                 g_alarm_enabled = true; g_alarm_hour = hh; g_alarm_min = mm;
+                alarm_key_clear();
                 alarm_save();
                 printf("Alarm %02d:%02d\n", hh, mm);
             } else {
@@ -1087,16 +1256,40 @@ static bool button_poll(void) {
     return stable || last_short_ms != 0 || (now - change_ms) < 25;
 }
 
+// Give the USB host a short moment to enumerate before sampling the power
+// state for the first render; otherwise USB-powered boots draw a "BAT" frame
+// first and then re-render "USB" a couple of seconds later.
+static void wait_usb_enumerate_ms(int ms) {
+    absolute_time_t deadline = make_timeout_time_ms(ms);
+    while (!time_reached(deadline) && !board_usb_powered()) {
+        watchdog_update();
+        sleep_ms(10);
+    }
+}
+
 static void check_alarm(void) {
     if (!g_alarm_enabled || g_alarm_ringing) return;
     struct tm t;
     if (!rtc_get_time(&t)) return;
-    if (t.tm_hour != g_alarm_hour || t.tm_min != g_alarm_min) return;
-    long long key = ((long long)(t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday) * 10000 + t.tm_hour * 100 + t.tm_min;
+    struct tm target = t;
+    target.tm_hour = g_alarm_hour;
+    target.tm_min = g_alarm_min;
+    target.tm_sec = 0;
+    time_t now = mktime(&t);
+    time_t tgt = mktime(&target);
+    if (now < tgt) return;
+    // A deep-sleep wake can land seconds late (LPOSC drift, panel refresh), so
+    // fire anywhere inside the grace window instead of only in the exact minute.
+    if (now - tgt > ALARM_GRACE_SECONDS) return;
+    uint32_t key = alarm_make_key(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                                  g_alarm_hour, g_alarm_min);
     if (key == g_alarm_last_key) return;
     g_alarm_last_key = key;
+    alarm_key_store();
     g_alarm_ringing = true;
+    g_alarm_ring_start_us = time_us_64();
     g_next_beep_us = 0;
+    printf("Alarm ringing %02d:%02d\n", g_alarm_hour, g_alarm_min);
     render_current();
 }
 
@@ -1120,15 +1313,16 @@ int main(void) {
     rtc_bus_init(); watchdog_update();
     battery_init(); watchdog_update();
     logbook_init(); watchdog_update();
-    if (!settings_load()) { settings_restore_scratch(); g_settings_saved_ok = true; }
-    else settings_store_scratch();
-    watchdog_update();
+    settings_load(); watchdog_update();
     // Audio/codec PIO clocks are only needed for beeps (audio_beep initializes lazily).
-    alarm_load(); watchdog_update();
+    alarm_load();
+    alarm_key_restore();
+    watchdog_update();
     sync_aon_time(); watchdog_update();
     bsp_epd_init(); watchdog_update();
     // Sample USB state before the first render so a hot-plug during the
     // initial (slow) e-paper refresh still triggers a re-render.
+    wait_usb_enumerate_ms(250);
     bool last_usb = board_usb_powered();
     if (!last_usb) low_battery_check();
     last_usb = board_usb_powered();
@@ -1153,6 +1347,10 @@ int main(void) {
         check_alarm();
         if (g_alarm_ringing) {
             uint64_t now = time_us_64();
+            if (now - g_alarm_ring_start_us >= (uint64_t)ALARM_RING_TIMEOUT_MS * 1000ull) {
+                stop_alarm_if_ringing();
+                continue;
+            }
             if (now >= g_next_beep_us) {
                 g_next_beep_us = now + 1200000ull;
                 gpio_put(PIN_LED, (now / 500000ull) & 1 ? 0 : 1);

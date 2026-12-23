@@ -45,6 +45,18 @@ int battery_percent(void) {
     return (int)((v - v_empty) / (v_full - v_empty) * 100.0f + 0.5f);
 }
 
+// Set when the low-battery latch recovery proved that external power is
+// present although TinyUSB never enumerated (charger-only supply / bad cable).
+static bool s_charger_detected = false;
+
+void battery_mark_charger_detected(void) {
+    s_charger_detected = true;
+}
+
+bool battery_charger_detected(void) {
+    return s_charger_detected;
+}
+
 bool board_usb_powered(void) {
     // Use the TinyUSB device state instead of SIE_STATUS.VBUS_DETECTED:
     // the RP2040/RP2350 TinyUSB DCD force-enables VBUS detect, so after an

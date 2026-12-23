@@ -328,7 +328,8 @@ void info_calendar_render(bool week_starts_monday, bool browsing) {
         if (col >= 7) { col = 0; row++; }
     }
     if (browsing) {
-        ui_draw_footer("短按下月 长按上月 双击返回");
+        // Too wide for font 2 at 200 px; keep the wording at font 1.
+        ui_draw_text_centered(179, 1, "短按下月 长按上月 双击返回");
     } else {
         char ev[96];
         if (schedule_next_event_loaded(&t, ev, sizeof(ev))) ui_draw_footer(ev);
