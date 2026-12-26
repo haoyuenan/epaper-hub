@@ -140,6 +140,15 @@ typedef enum es8311_resolution_t {
 void es8311_init(pico_audio_t pico_audio);
 
 /**
+ * @brief Put the ES8311 into standby (digital reset + all analog blocks off)
+ *
+ * The codec remains powered by the board's always-on 3V3 rail, so leaving it
+ * active after a beep keeps drawing milliamps even while the MCU sleeps.
+ * Call es8311_init() again before the next playback.
+ */
+void es8311_standby(void);
+
+/**
  * @brief Set output volume
  *
  * Volume paramter out of <0, 100> interval will be truncated.

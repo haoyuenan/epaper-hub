@@ -149,6 +149,28 @@ bool sd_spi_init(void) {
 }
 
 bool sd_spi_ready(void) { return s_inited && s_ready; }
+
+void sd_spi_low_power(void) {
+    s_ready = false;
+    if (s_inited) {
+        cs(true);
+        spi_deinit(SD_SPI);
+        s_inited = false;
+    }
+    // The board has 10K pull-ups to 3V3 on CS/CLK/MISO/MOSI. Driving any of
+    // them low would continuously sink current through those pull-ups, so
+    // release every line to high-Z (output disabled, input buffer off) and
+    // let the external pull-ups hold them safely high/deselected.
+    static const uint8_t k_sd_pins[] = {PIN_SD_CS, PIN_SD_CLK, PIN_SD_MISO, PIN_SD_MOSI};
+    for (size_t i = 0; i < sizeof(k_sd_pins) / sizeof(k_sd_pins[0]); i++) {
+        uint pin = k_sd_pins[i];
+        gpio_set_function(pin, GPIO_FUNC_SIO);
+        gpio_set_dir(pin, GPIO_IN);
+        gpio_disable_pulls(pin);
+        gpio_set_input_enabled(pin, false);
+        gpio_set_oeover(pin, GPIO_OVERRIDE_LOW);
+    }
+}
 uint32_t sd_spi_sector_count(void) { return s_sectors ? s_sectors : 0xFFFFFFFFu; }
 
 bool sd_spi_read(uint32_t sector, uint8_t *buf) {

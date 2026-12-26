@@ -384,6 +384,18 @@ void es8311_init(pico_audio_t pico_audio)
     es8311_write_reg(ES8311_DAC_REG37, 0x08); // Bypass DAC equalizer - NOT default
 }
 
+void es8311_standby(void) {
+    // Correct ES8311 power-down order (user guide 9.2 / Zephyr quiesce):
+    // power down DAC, PGA/ADC modulator, then all shared analog blocks with
+    // VMIDSEL=00 (REG0D=0xFC, the chip default). Writing 0xFF here is WRONG:
+    // its low bits select VMID fast-charge, and without the REG0E/REG12
+    // writes the PGA, ADC modulator and DAC stay powered (mA-level drain).
+    es8311_write_reg(ES8311_SYSTEM_REG12, 0x02); // PDN_DAC
+    es8311_write_reg(ES8311_SYSTEM_REG0E, 0x62); // PDN_PGA | PDN_MOD
+    es8311_write_reg(ES8311_SYSTEM_REG0D, 0xFC); // all analog PDN, VMID off
+    es8311_write_reg(ES8311_RESET_REG00, 0x1F);  // digital reset / CSM off
+}
+
 int es8311_voice_volume_set(int volume)
 {
     if (volume < 0) {

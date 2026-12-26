@@ -17,6 +17,7 @@
 #include "i2c_bus.h"
 #include "shtc3.h"
 #include "battery.h"
+#include "sd_spi.h"
 #include "logbook.h"
 #include "file_sync.h"
 #include "audio.h"
@@ -89,6 +90,27 @@ static void board_power_init(void) {
     gpio_init(PIN_LED);
     gpio_set_dir(PIN_LED, GPIO_OUT);
     gpio_put(PIN_LED, 1); // active low LED off
+}
+
+// Park an unused pad in the lowest-leakage state (no pulls, input buffer off,
+// output disabled). RP2350 reset pulls are weak but still draw current from
+// anything externally driven.
+static void pin_low_leakage(uint pin) {
+    gpio_set_function(pin, GPIO_FUNC_SIO);
+    gpio_set_dir(pin, GPIO_IN);
+    gpio_disable_pulls(pin);
+    gpio_set_input_enabled(pin, false);
+    gpio_set_oeover(pin, GPIO_OVERRIDE_LOW);
+}
+
+static void board_prepare_deep_sleep(void) {
+    audio_shutdown();
+    bsp_epd_shutdown();
+    sd_spi_low_power();
+    static const uint8_t k_unused_pins[] = {2, 8, 16, 17, 21, 22, 26, 27};
+    for (size_t i = 0; i < sizeof(k_unused_pins) / sizeof(k_unused_pins[0]); i++) {
+        pin_low_leakage(k_unused_pins[i]);
+    }
 }
 
 static void sync_aon_time(void) {
@@ -231,8 +253,7 @@ static void idle_wait_until_us(uint64_t target_us) {
     // On battery we are about to idle until the next refresh/alarm. Put the
     // panel controller into deep sleep and cut its 3.3V rail to save power;
     // the next render will power it back up and do a full refresh.
-    audio_shutdown();
-    bsp_epd_shutdown();
+    board_prepare_deep_sleep();
     g_force_full_refresh = true;
     g_partial_refresh_count = 0;
     // Real deep sleep: power down the switched core and wake by AON timer or
@@ -922,7 +943,7 @@ static void handle_line(char *line) {
         printf("Sleeping %d s...\n", secs);
         fflush(stdout);
         // Deep sleep powers the core down, so park the panel safely first.
-        bsp_epd_shutdown();
+        board_prepare_deep_sleep();
         g_force_full_refresh = true;
         g_partial_refresh_count = 0;
         uint64_t target = time_us_64() + (uint64_t)secs * 1000000ull;
@@ -1028,6 +1049,7 @@ int main(void) {
     powman_clear_alarm();
     pwr_button_init(); watchdog_update();
     i2c_bus_init(); watchdog_update();
+    audio_force_standby(); watchdog_update();
     battery_init(); watchdog_update();
     logbook_init(); watchdog_update();
     settings_init(); watchdog_update();

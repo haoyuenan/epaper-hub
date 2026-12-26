@@ -21,11 +21,14 @@ typedef struct {
     uint8_t gen;
 } settings_values_t;
 
-static settings_values_t s_settings = {false, 0, false, false, true, true, 0};
+// Default to a 15-minute refresh: on battery every wake is a Pstate reboot
+// plus a full e-paper refresh, so 1 minute is far too expensive out of the box.
+#define SETTINGS_DEFAULT_REFRESH_IDX 3
+static settings_values_t s_settings = {false, SETTINGS_DEFAULT_REFRESH_IDX, false, false, true, true, 0};
 static bool s_saved_ok = false;
 
 static settings_values_t settings_defaults(void) {
-    settings_values_t v = {false, 0, false, false, true, true, 0};
+    settings_values_t v = {false, SETTINGS_DEFAULT_REFRESH_IDX, false, false, true, true, 0};
     return v;
 }
 

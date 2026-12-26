@@ -60,10 +60,49 @@ static void epd_rst(bool level) { gpio_put(PIN_EPD_RST, level ? 1 : 0); }
 
 static bool s_powered = false;
 static bool s_partial_ready = false;
+static bool s_spi_ready = false;
+
+// Park every panel input at 0V and release the SPI pins. With the 3.3V rail
+// switched off, driving any signal high would back-power the panel through
+// its ESD clamp diodes.
+static void epd_pins_idle(void) {
+    if (s_spi_ready) {
+        spi_deinit(EPD_SPI);
+        s_spi_ready = false;
+    }
+    gpio_init(PIN_EPD_CS); gpio_set_dir(PIN_EPD_CS, GPIO_OUT); gpio_put(PIN_EPD_CS, 0);
+    gpio_init(PIN_EPD_SCK); gpio_set_dir(PIN_EPD_SCK, GPIO_OUT); gpio_put(PIN_EPD_SCK, 0);
+    gpio_init(PIN_EPD_MOSI); gpio_set_dir(PIN_EPD_MOSI, GPIO_OUT); gpio_put(PIN_EPD_MOSI, 0);
+    gpio_init(PIN_EPD_DC); gpio_set_dir(PIN_EPD_DC, GPIO_OUT); gpio_put(PIN_EPD_DC, 0);
+    gpio_init(PIN_EPD_RST); gpio_set_dir(PIN_EPD_RST, GPIO_OUT); gpio_put(PIN_EPD_RST, 0);
+    gpio_init(PIN_EPD_BUSY); gpio_set_dir(PIN_EPD_BUSY, GPIO_IN); gpio_pull_down(PIN_EPD_BUSY);
+}
+
+static void epd_pins_active(void) {
+    gpio_init(PIN_EPD_CS); gpio_set_dir(PIN_EPD_CS, GPIO_OUT); gpio_put(PIN_EPD_CS, 1);
+    gpio_init(PIN_EPD_DC); gpio_set_dir(PIN_EPD_DC, GPIO_OUT); gpio_put(PIN_EPD_DC, 0);
+    gpio_init(PIN_EPD_RST); gpio_set_dir(PIN_EPD_RST, GPIO_OUT); gpio_put(PIN_EPD_RST, 1);
+    gpio_init(PIN_EPD_BUSY); gpio_set_dir(PIN_EPD_BUSY, GPIO_IN); gpio_pull_up(PIN_EPD_BUSY);
+    spi_init(EPD_SPI, 10 * 1000 * 1000);
+    gpio_set_function(PIN_EPD_SCK, GPIO_FUNC_SPI);
+    gpio_set_function(PIN_EPD_MOSI, GPIO_FUNC_SPI);
+    s_spi_ready = true;
+}
 
 void bsp_epd_power(bool on) {
-    gpio_put(PIN_EPD_PWR, on ? 0 : 1); // active low
-    s_powered = on;
+    if (on) {
+        if (s_powered) return;
+        // Pins are parked low, so raise the rail before enabling any signal.
+        gpio_put(PIN_EPD_PWR, 0); // active low
+        s_powered = true;
+        sleep_ms(10);
+        epd_pins_active();
+    } else {
+        if (!s_powered) return;
+        epd_pins_idle();
+        gpio_put(PIN_EPD_PWR, 1);
+        s_powered = false;
+    }
 }
 
 bool bsp_epd_powered(void) { return s_powered; }
@@ -175,19 +214,12 @@ static void epd_write_ram(uint8_t cmd, const uint8_t *image) {
 bool bsp_epd_init(void) {
     gpio_init(PIN_EPD_PWR);
     gpio_set_dir(PIN_EPD_PWR, GPIO_OUT);
-    gpio_put(PIN_EPD_PWR, 1);
-    gpio_init(PIN_EPD_CS); gpio_set_dir(PIN_EPD_CS, GPIO_OUT); gpio_put(PIN_EPD_CS, 1);
-    gpio_init(PIN_EPD_DC); gpio_set_dir(PIN_EPD_DC, GPIO_OUT); gpio_put(PIN_EPD_DC, 0);
-    gpio_init(PIN_EPD_RST); gpio_set_dir(PIN_EPD_RST, GPIO_OUT); gpio_put(PIN_EPD_RST, 1);
-    gpio_init(PIN_EPD_BUSY); gpio_set_dir(PIN_EPD_BUSY, GPIO_IN); gpio_pull_up(PIN_EPD_BUSY);
-    spi_init(EPD_SPI, 10 * 1000 * 1000);
-    gpio_set_function(PIN_EPD_SCK, GPIO_FUNC_SPI);
-    gpio_set_function(PIN_EPD_MOSI, GPIO_FUNC_SPI);
-    bsp_epd_power(true);
-    sleep_ms(10);
+    gpio_put(PIN_EPD_PWR, 1); // panel rail starts off
+    epd_pins_idle();
+    s_powered = false;
     s_partial_ready = false;
-    // The first bsp_epd_display()/bsp_epd_display_partial() performs the
-    // controller init for the requested mode, so do not run a full init here.
+    // The first bsp_epd_display()/bsp_epd_display_partial() powers the panel
+    // and performs the controller init for the requested mode.
     return true;
 }
 
@@ -199,10 +231,7 @@ bool bsp_epd_clear(void) {
 
 bool bsp_epd_display(const uint8_t *image) {
     s_partial_ready = false;
-    if (!s_powered) {
-        bsp_epd_power(true);
-        sleep_ms(10);
-    }
+    if (!s_powered) bsp_epd_power(true);
     if (!epd_init_full()) return false;
     epd_write_ram(0x24, image);
     epd_write_ram(0x26, image);
